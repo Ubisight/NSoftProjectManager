@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+
+# Build Windows
+build/
+dist/
+*.spec
+
+# Donnees locales et partagees
+*.csv
+meta.json
+*.lock
+sauvegardes_nsoft/
+config.json
+
+# Editeurs et systeme
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Anciens prototypes conserves uniquement en local
+launcher_app.py
+LAUNCHER_README.md
+install_launcher.cmd
+build_exe.cmd
+OpenProject.cmd
+CADRAGE.md

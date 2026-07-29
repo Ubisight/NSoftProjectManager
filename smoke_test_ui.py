@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import tempfile
+import tkinter as tk
+from datetime import date, timedelta
+
+import nsoft_project_manager.app as app_module
+from nsoft_project_manager.config import AppConfig
+from nsoft_project_manager.forms import RecordDialog
+
+
+def descendants(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from descendants(child)
+
+
+def run() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_ui_") as data_folder:
+        app_module.load_config = lambda: AppConfig(
+            shared_data_folder=data_folder,
+            user_name="Test",
+            company_name="NSoft Test",
+        )
+        root = tk.Tk()
+        root.withdraw()
+        app = app_module.ProjectManagerApp(root)
+        repository = app.repository
+        assert repository is not None
+
+        employee = repository.upsert_employee(
+            {"name": "Camille", "role": "Cheffe de projet", "active": "Oui"},
+            "Test",
+        )
+        previous_task_id = ""
+        for index in range(16):
+            start = date.today() + timedelta(days=index * 5)
+            project = repository.upsert_project(
+                {
+                    "name": f"Projet {index + 1:02d}",
+                    "owner_id": employee["employee_id"],
+                    "status": "En cours",
+                    "start_date": start.strftime("%Y-%m-%d"),
+                    "due_date": (start + timedelta(days=30)).strftime("%Y-%m-%d"),
+                    "commercial_due_date": (start + timedelta(days=35)).strftime("%Y-%m-%d"),
+                },
+                "Test",
+            )
+            first_task = repository.upsert_task(
+                {
+                    "project_id": project["project_id"],
+                    "task_type": "Tache",
+                    "title": f"Preparation {index + 1}",
+                    "assignee_id": employee["employee_id"],
+                    "status": "En cours",
+                    "priority": "Normale",
+                    "start_date": start.strftime("%Y-%m-%d"),
+                    "due_date": (start + timedelta(days=10)).strftime("%Y-%m-%d"),
+                    "progress": "35",
+                    "dependency_task_ids": previous_task_id,
+                },
+                "Test",
+            )
+            repository.upsert_task(
+                {
+                    "project_id": project["project_id"],
+                    "task_type": "Jalon",
+                    "title": f"Validation {index + 1}",
+                    "status": "A faire",
+                    "priority": "Haute",
+                    "start_date": (start + timedelta(days=20)).strftime("%Y-%m-%d"),
+                    "due_date": (start + timedelta(days=20)).strftime("%Y-%m-%d"),
+                    "progress": "0",
+                    "dependency_task_ids": first_task["task_id"],
+                },
+                "Test",
+            )
+            previous_task_id = first_task["task_id"]
+
+        repository.upsert_event(
+            {
+                "event_type": "Rendez-vous entreprise",
+                "title": "Revue mensuelle",
+                "employee_id": employee["employee_id"],
+                "start_date": date.today().strftime("%Y-%m-%d"),
+                "end_date": date.today().strftime("%Y-%m-%d"),
+                "location": "Bureau",
+            },
+            "Test",
+        )
+        app.refresh_all()
+        root.update_idletasks()
+
+        assert len(app.timeline_canvas.find_all()) > 50
+        assert len(app.timeline_labels_canvas.find_all()) > 50
+        assert len(app._agenda_hit_cells) == 42
+        assert len(app.portfolio_tree.tree.get_children()) == 16
+        assert any(task.get("dependency_task_ids") for task in app.tasks)
+
+        scrollregion = [float(value) for value in app.timeline_canvas.cget("scrollregion").split()]
+        assert scrollregion[3] > 16 * 44
+        dashboard_region = [
+            float(value) for value in app.dashboard_canvas.cget("scrollregion").split()
+        ]
+        assert dashboard_region[3] >= 600
+        assert app.portfolio_tree.tree.cget("xscrollcommand")
+
+        def select_dependencies():
+            dialog_window = next(
+                child for child in root.winfo_children() if isinstance(child, tk.Toplevel)
+            )
+            listbox = next(
+                child for child in descendants(dialog_window) if isinstance(child, tk.Listbox)
+            )
+            assert listbox.cget("selectmode") == "multiple"
+            listbox.selection_set(0)
+            listbox.selection_set(1)
+            save_button = next(
+                child
+                for child in descendants(dialog_window)
+                if child.winfo_class() == "TButton" and child.cget("text") == "Enregistrer"
+            )
+            save_button.invoke()
+
+        root.after(50, select_dependencies)
+        dependency_dialog = RecordDialog(
+            root,
+            "Dependances",
+            [
+                {
+                    "name": "dependencies",
+                    "label": "Taches precedentes",
+                    "type": "multiselect",
+                    "choices": [("TSK-1", "Premiere"), ("TSK-2", "Deuxieme")],
+                }
+            ],
+        )
+        assert dependency_dialog.result == {"dependencies": "TSK-1,TSK-2"}
+        root.destroy()
+
+
+if __name__ == "__main__":
+    run()
+    print("UI smoke test: OK")
