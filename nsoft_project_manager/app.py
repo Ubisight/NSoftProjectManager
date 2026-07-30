@@ -8,8 +8,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .config import APP_NAME, AppConfig, load_config, save_config
+from .editlock import HEARTBEAT_SECONDS, EditLock
 from .forms import RecordDialog
 from .storage import (
+    ConflictError,
     CsvRepository,
     EVENT_TYPES,
     PROJECT_STATUSES,
@@ -144,6 +146,10 @@ class ProjectManagerApp:
         self.agenda_day_summary = tk.StringVar(value="")
         self._agenda_hit_cells = []
         self.status_message = tk.StringVar(value="Configuration requise")
+        self.edit_lock = None
+        self.lock_status_message = tk.StringVar(value="Verrou d'edition indisponible.")
+        self._auto_lock_stack = []
+        self._notified_requests = set()
 
         self._apply_style()
         self._build_shell()
@@ -154,6 +160,8 @@ class ProjectManagerApp:
             self.activate_repository()
 
         self.root.after(30000, self._periodic_refresh)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(HEARTBEAT_SECONDS * 1000, self._heartbeat_tick)
 
     def _apply_style(self):
         self.root.configure(bg="#F3EFE7")
@@ -206,8 +214,25 @@ class ProjectManagerApp:
             side="right", padx=(8, 0)
         )
         ttk.Button(button_bar, text="Actualiser", command=self.refresh_all).pack(side="right")
+        self.lock_button = ttk.Button(
+            button_bar, text="Prendre la main", command=self.toggle_edit_lock
+        )
+        self.lock_button.pack(side="right", padx=(8, 0))
 
         self.header_frame.columnconfigure(0, weight=1)
+
+        self.lock_banner = tk.Frame(self.root, bg="#FEF3C7", padx=20, pady=6)
+        self.lock_banner.pack(fill="x")
+        self.lock_banner_label = tk.Label(
+            self.lock_banner,
+            textvariable=self.lock_status_message,
+            bg="#FEF3C7",
+            fg="#92400E",
+            anchor="w",
+            justify="left",
+            font=("Segoe UI", 10, "bold"),
+        )
+        self.lock_banner_label.pack(fill="x")
 
         content = ttk.Frame(self.root, padding=(16, 16, 16, 8))
         content.pack(fill="both", expand=True)
@@ -829,6 +854,11 @@ class ProjectManagerApp:
             messagebox.showerror(APP_NAME, f"Impossible d'initialiser le dossier partage.\n\n{exc}")
             return
 
+        if self.edit_lock is not None:
+            self.edit_lock.release()
+        self.edit_lock = EditLock(self.config.shared_data_folder, self.config.user_name)
+        self._notified_requests = set()
+
         self.subtitle_label.configure(
             text=(
                 f"{self.config.company_name} - dossier partage: "
@@ -870,6 +900,7 @@ class ProjectManagerApp:
             text=f"Derniere actualisation: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}"
         )
         self.status_message.set("Donnees rechargees avec succes.")
+        self.refresh_lock_banner()
 
     def refresh_metrics(self):
         today = date.today()
@@ -1715,193 +1746,281 @@ class ProjectManagerApp:
         canvas.xview_moveto(previous_x)
 
     def add_project(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        data = self._show_project_dialog(is_new=True)
-        if not data:
-            return
-        self.repository.upsert_project(data, self.config.user_name)
-        self.status_message.set("Projet enregistre.")
-        self.refresh_all()
+        try:
+            data = self._show_project_dialog(is_new=True)
+            if not data:
+                return
+            self.repository.upsert_project(data, self.config.user_name)
+            self.status_message.set("Projet enregistre.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def edit_project(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        project = self._get_selected_project()
-        if not project:
-            messagebox.showinfo(APP_NAME, "Selectionnez un projet a modifier.")
-            return
-        data = self._show_project_dialog(project)
-        if not data:
-            return
-        data["project_id"] = project["project_id"]
-        self.repository.upsert_project(data, self.config.user_name)
-        self.status_message.set("Modifications du projet enregistrees.")
-        self.refresh_all()
+        try:
+            project = self._get_selected_project()
+            if not project:
+                messagebox.showinfo(APP_NAME, "Selectionnez un projet a modifier.")
+                return
+            data = self._show_project_dialog(project)
+            if not data:
+                return
+            data["project_id"] = project["project_id"]
+            self.repository.upsert_project(
+                data,
+                self.config.user_name,
+                expected_updated_at=project.get("updated_at", ""),
+            )
+            self.status_message.set("Modifications du projet enregistrees.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def delete_project(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        project = self._get_selected_project()
-        if not project:
-            messagebox.showinfo(APP_NAME, "Selectionnez un projet a supprimer.")
-            return
-        if not messagebox.askyesno(
-            APP_NAME,
-            f"Supprimer le projet '{project.get('name', '')}' et toutes ses taches ?",
-        ):
-            return
-        self.repository.delete_project(project["project_id"], self.config.user_name)
-        self.status_message.set("Projet supprime.")
-        self.refresh_all()
+        try:
+            project = self._get_selected_project()
+            if not project:
+                messagebox.showinfo(APP_NAME, "Selectionnez un projet a supprimer.")
+                return
+            if not messagebox.askyesno(
+                APP_NAME,
+                f"Supprimer le projet '{project.get('name', '')}' et toutes ses taches ?",
+            ):
+                return
+            self.repository.delete_project(project["project_id"], self.config.user_name)
+            self.status_message.set("Projet supprime.")
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def add_task(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        data = self._show_task_dialog(is_new=True)
-        if not data:
-            return
-        self.repository.upsert_task(data, self.config.user_name)
-        self.status_message.set("Tache enregistree.")
-        self.refresh_all()
+        try:
+            data = self._show_task_dialog(is_new=True)
+            if not data:
+                return
+            self.repository.upsert_task(data, self.config.user_name)
+            self.status_message.set("Tache enregistree.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def add_milestone(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        data = self._show_task_dialog(initial={"task_type": "Jalon"}, is_new=True)
-        if not data:
-            return
-        self.repository.upsert_task(data, self.config.user_name)
-        self.status_message.set("Jalon enregistre.")
-        self.refresh_all()
+        try:
+            data = self._show_task_dialog(initial={"task_type": "Jalon"}, is_new=True)
+            if not data:
+                return
+            self.repository.upsert_task(data, self.config.user_name)
+            self.status_message.set("Jalon enregistre.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def edit_task(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        task = self._get_selected_task()
-        if not task:
-            messagebox.showinfo(APP_NAME, "Selectionnez une tache a modifier.")
-            return
-        data = self._show_task_dialog(task)
-        if not data:
-            return
-        data["task_id"] = task["task_id"]
-        self.repository.upsert_task(data, self.config.user_name)
-        self.status_message.set("Modifications de la tache enregistrees.")
-        self.refresh_all()
+        try:
+            task = self._get_selected_task()
+            if not task:
+                messagebox.showinfo(APP_NAME, "Selectionnez une tache a modifier.")
+                return
+            data = self._show_task_dialog(task)
+            if not data:
+                return
+            data["task_id"] = task["task_id"]
+            self.repository.upsert_task(
+                data,
+                self.config.user_name,
+                expected_updated_at=task.get("updated_at", ""),
+            )
+            self.status_message.set("Modifications de la tache enregistrees.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def delete_task(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        task = self._get_selected_task()
-        if not task:
-            messagebox.showinfo(APP_NAME, "Selectionnez une tache a supprimer.")
-            return
-        if not messagebox.askyesno(APP_NAME, f"Supprimer la tache '{task.get('title', '')}' ?"):
-            return
-        self.repository.delete_task(task["task_id"], self.config.user_name)
-        self.status_message.set("Tache supprimee.")
-        self.refresh_all()
+        try:
+            task = self._get_selected_task()
+            if not task:
+                messagebox.showinfo(APP_NAME, "Selectionnez une tache a supprimer.")
+                return
+            if not messagebox.askyesno(APP_NAME, f"Supprimer la tache '{task.get('title', '')}' ?"):
+                return
+            self.repository.delete_task(task["task_id"], self.config.user_name)
+            self.status_message.set("Tache supprimee.")
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def add_employee(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        data = self._show_employee_dialog()
-        if not data:
-            return
-        self.repository.upsert_employee(data, self.config.user_name)
-        self.status_message.set("Collaborateur enregistre.")
-        self.refresh_all()
+        try:
+            data = self._show_employee_dialog()
+            if not data:
+                return
+            self.repository.upsert_employee(data, self.config.user_name)
+            self.status_message.set("Collaborateur enregistre.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def edit_employee(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        employee = self._get_selected_employee()
-        if not employee:
-            messagebox.showinfo(APP_NAME, "Selectionnez un collaborateur a modifier.")
-            return
-        data = self._show_employee_dialog(employee)
-        if not data:
-            return
-        data["employee_id"] = employee["employee_id"]
-        self.repository.upsert_employee(data, self.config.user_name)
-        self.status_message.set("Modifications du collaborateur enregistrees.")
-        self.refresh_all()
+        try:
+            employee = self._get_selected_employee()
+            if not employee:
+                messagebox.showinfo(APP_NAME, "Selectionnez un collaborateur a modifier.")
+                return
+            data = self._show_employee_dialog(employee)
+            if not data:
+                return
+            data["employee_id"] = employee["employee_id"]
+            self.repository.upsert_employee(
+                data,
+                self.config.user_name,
+                expected_updated_at=employee.get("updated_at", ""),
+            )
+            self.status_message.set("Modifications du collaborateur enregistrees.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def delete_employee(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        employee = self._get_selected_employee()
-        if not employee:
-            messagebox.showinfo(APP_NAME, "Selectionnez un collaborateur a supprimer.")
-            return
-        if not messagebox.askyesno(APP_NAME, f"Supprimer '{employee.get('name', '')}' ?"):
-            return
-        self.repository.delete_employee(employee["employee_id"], self.config.user_name)
-        self.status_message.set("Collaborateur supprime.")
-        self.refresh_all()
+        try:
+            employee = self._get_selected_employee()
+            if not employee:
+                messagebox.showinfo(APP_NAME, "Selectionnez un collaborateur a supprimer.")
+                return
+            if not messagebox.askyesno(APP_NAME, f"Supprimer '{employee.get('name', '')}' ?"):
+                return
+            self.repository.delete_employee(employee["employee_id"], self.config.user_name)
+            self.status_message.set("Collaborateur supprime.")
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def add_unavailability(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        selected_date = self.agenda_selected_date.strftime("%Y-%m-%d")
-        data = self._show_event_dialog(
-            initial={
-                "event_type": "Indisponibilite",
-                "start_date": selected_date,
-                "end_date": selected_date,
-            }
-        )
-        if not data:
-            return
-        self.repository.upsert_event(data, self.config.user_name)
-        self.status_message.set("Indisponibilite enregistree.")
-        self.refresh_all()
+        try:
+            selected_date = self.agenda_selected_date.strftime("%Y-%m-%d")
+            data = self._show_event_dialog(
+                initial={
+                    "event_type": "Indisponibilite",
+                    "start_date": selected_date,
+                    "end_date": selected_date,
+                }
+            )
+            if not data:
+                return
+            self.repository.upsert_event(data, self.config.user_name)
+            self.status_message.set("Indisponibilite enregistree.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def add_company_meeting(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        selected_date = self.agenda_selected_date.strftime("%Y-%m-%d")
-        data = self._show_event_dialog(
-            initial={
-                "event_type": "Rendez-vous entreprise",
-                "start_date": selected_date,
-                "end_date": selected_date,
-            }
-        )
-        if not data:
-            return
-        self.repository.upsert_event(data, self.config.user_name)
-        self.status_message.set("Rendez-vous entreprise enregistre.")
-        self.refresh_all()
+        try:
+            selected_date = self.agenda_selected_date.strftime("%Y-%m-%d")
+            data = self._show_event_dialog(
+                initial={
+                    "event_type": "Rendez-vous entreprise",
+                    "start_date": selected_date,
+                    "end_date": selected_date,
+                }
+            )
+            if not data:
+                return
+            self.repository.upsert_event(data, self.config.user_name)
+            self.status_message.set("Rendez-vous entreprise enregistre.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def edit_event(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        event = self._get_selected_event()
-        if not event:
-            messagebox.showinfo(APP_NAME, "Selectionnez un evenement a modifier.")
-            return
-        data = self._show_event_dialog(event)
-        if not data:
-            return
-        data["event_id"] = event["event_id"]
-        self.repository.upsert_event(data, self.config.user_name)
-        self.status_message.set("Modifications de l'evenement enregistrees.")
-        self.refresh_all()
+        try:
+            event = self._get_selected_event()
+            if not event:
+                messagebox.showinfo(APP_NAME, "Selectionnez un evenement a modifier.")
+                return
+            data = self._show_event_dialog(event)
+            if not data:
+                return
+            data["event_id"] = event["event_id"]
+            self.repository.upsert_event(
+                data,
+                self.config.user_name,
+                expected_updated_at=event.get("updated_at", ""),
+            )
+            self.status_message.set("Modifications de l'evenement enregistrees.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def delete_event(self):
-        if not self.repository:
+        if not self._begin_edit():
             return
-        event = self._get_selected_event()
-        if not event:
-            messagebox.showinfo(APP_NAME, "Selectionnez un evenement a supprimer.")
-            return
-        if not messagebox.askyesno(APP_NAME, f"Supprimer l'evenement '{event.get('title', '')}' ?"):
-            return
-        self.repository.delete_event(event["event_id"], self.config.user_name)
-        self.status_message.set("Evenement supprime.")
-        self.refresh_all()
+        try:
+            event = self._get_selected_event()
+            if not event:
+                messagebox.showinfo(APP_NAME, "Selectionnez un evenement a supprimer.")
+                return
+            if not messagebox.askyesno(APP_NAME, f"Supprimer l'evenement '{event.get('title', '')}' ?"):
+                return
+            self.repository.delete_event(event["event_id"], self.config.user_name)
+            self.status_message.set("Evenement supprime.")
+            self.refresh_all()
+        finally:
+            self._end_edit()
 
     def save_snapshot_to_memory_link(self):
         if not self.repository:
@@ -2621,6 +2740,11 @@ class ProjectManagerApp:
             "Projet",
             field_specs,
             self._prepare_dates_for_dialog(initial_values, ["start_date", "due_date", "commercial_due_date"]),
+            on_validate=self._lock_guarded_validator(
+                "project",
+                (initial or {}).get("project_id", ""),
+                (initial or {}).get("updated_at") if initial else None,
+            ),
             primary_text="Enregistrer le projet" if is_new else "Enregistrer les modifications",
             hint_text="Validez ce formulaire pour enregistrer clairement les modifications du projet dans le dossier partage. Les dates se saisissent au format JJ/MM/YYYY.",
         )
@@ -2704,7 +2828,12 @@ class ProjectManagerApp:
             "Tache",
             field_specs,
             self._prepare_dates_for_dialog(initial_values, ["start_date", "due_date"]),
-            on_validate=self._validate_task_payload,
+            on_validate=self._lock_guarded_validator(
+                "task",
+                (initial or {}).get("task_id", ""),
+                (initial or {}).get("updated_at") if initial else None,
+                extra=self._validate_task_payload,
+            ),
             primary_text="Enregistrer la tache" if is_new else "Enregistrer les modifications",
             hint_text="Dates au format JJ/MM/YYYY. Dans 'Taches precedentes', cliquez sur chaque dependance a ajouter : plusieurs choix sont possibles sans utiliser Ctrl.",
         )
@@ -2724,6 +2853,11 @@ class ProjectManagerApp:
             "Collaborateur",
             field_specs,
             initial_values,
+            on_validate=self._lock_guarded_validator(
+                "employee",
+                (initial or {}).get("employee_id", ""),
+                (initial or {}).get("updated_at") if initial else None,
+            ),
             primary_text="Enregistrer les modifications" if initial else "Enregistrer le collaborateur",
             hint_text="Confirmez avec le bouton d'enregistrement pour appliquer la fiche collaborateur a toute l'equipe.",
         )
@@ -2751,7 +2885,12 @@ class ProjectManagerApp:
             "Agenda entreprise",
             field_specs,
             self._prepare_dates_for_dialog(initial_values, ["start_date", "end_date"]),
-            on_validate=self._validate_event_payload,
+            on_validate=self._lock_guarded_validator(
+                "event",
+                (initial or {}).get("event_id", ""),
+                (initial or {}).get("updated_at") if initial else None,
+                extra=self._validate_event_payload,
+            ),
             primary_text="Enregistrer l'evenement",
             hint_text="Utilisez cette fiche pour alimenter le planning general de l'entreprise. Dates au format JJ/MM/YYYY.",
         )
@@ -2801,6 +2940,206 @@ class ProjectManagerApp:
         green = min(255, int(green + (255 - green) * 0.88))
         blue = min(255, int(blue + (255 - blue) * 0.88))
         return f"#{red:02x}{green:02x}{blue:02x}"
+
+    def refresh_lock_banner(self):
+        if not self.edit_lock:
+            self.lock_status_message.set(
+                "Verrou d'edition indisponible: dossier partage non configure."
+            )
+            self.lock_button.configure(text="Prendre la main", state="disabled")
+            self._set_lock_banner_colors("#E2E8F0", "#334155")
+            return
+
+        self.lock_button.configure(state="normal")
+        state = self.edit_lock.read_state()
+
+        if self.edit_lock.holds_lock():
+            message = "Vous avez la main sur l'edition."
+            pending = state.pending_requests(self.edit_lock.user_name, self.edit_lock.host_name)
+            if pending:
+                message += f" Demande(s) en attente: {', '.join(pending)}."
+            self.lock_button.configure(text="Liberer la main")
+            self._set_lock_banner_colors("#E7F4EF", "#0F5132")
+        elif state.is_free:
+            message = (
+                "Edition libre. Les formulaires prennent la main automatiquement "
+                "et la rendent a la fermeture."
+            )
+            self.lock_button.configure(text="Prendre la main")
+            self._set_lock_banner_colors("#FEF3C7", "#92400E")
+        elif state.is_stale():
+            message = (
+                f"Verrou inactif detenu par {state.holder_label()} depuis "
+                f"{format_datetime_display(state.acquired_at)}. Vous pouvez reprendre la main."
+            )
+            self.lock_button.configure(text="Reprendre la main")
+            self._set_lock_banner_colors("#FEF3C7", "#92400E")
+        else:
+            message = (
+                f"Lecture seule. Edition en cours par {state.holder_label()} depuis "
+                f"{format_datetime_display(state.acquired_at)}."
+            )
+            self.lock_button.configure(text="Demander la main")
+            self._set_lock_banner_colors("#FEE2E2", "#991B1B")
+
+        self.lock_status_message.set(message)
+
+    def _set_lock_banner_colors(self, background: str, foreground: str) -> None:
+        self.lock_banner.configure(bg=background)
+        self.lock_banner_label.configure(bg=background, fg=foreground)
+
+    def toggle_edit_lock(self):
+        if not self.edit_lock:
+            return
+        if self.edit_lock.holds_lock():
+            self.edit_lock.release()
+            self.status_message.set("Verrou libere.")
+            self.refresh_lock_banner()
+            return
+
+        state = self.edit_lock.read_state()
+        if state.is_free:
+            if self.edit_lock.acquire("manuel"):
+                self.status_message.set("Vous avez la main sur l'edition.")
+            else:
+                messagebox.showinfo(
+                    APP_NAME,
+                    "Un autre poste vient de prendre la main. Reessayez dans quelques instants.",
+                )
+        elif state.is_stale():
+            if messagebox.askyesno(
+                APP_NAME,
+                f"Le verrou est detenu par {state.holder_label()} mais inactif depuis "
+                f"{format_datetime_display(state.heartbeat or state.acquired_at)}.\n\n"
+                "Reprendre la main ?",
+            ):
+                if self.edit_lock.acquire("manuel", force=True):
+                    self.status_message.set("Vous avez repris la main sur l'edition.")
+        else:
+            self._offer_lock_request(state)
+
+        self.refresh_lock_banner()
+
+    def _offer_lock_request(self, state) -> None:
+        if messagebox.askyesno(
+            APP_NAME,
+            f"Edition en cours par {state.holder_label()} depuis "
+            f"{format_datetime_display(state.acquired_at)}.\n\nDemander la main ?",
+        ):
+            self.edit_lock.request()
+            self.status_message.set("Demande de verrou envoyee.")
+
+    def _heartbeat_tick(self):
+        try:
+            if self.edit_lock and self.edit_lock.holds_lock():
+                state = self.edit_lock.beat()
+                self._notify_pending_requests(state)
+            self.refresh_lock_banner()
+        finally:
+            self.root.after(HEARTBEAT_SECONDS * 1000, self._heartbeat_tick)
+
+    def _notify_pending_requests(self, state) -> None:
+        if self.root.grab_current() is not None:
+            return
+        pending = state.pending_requests(self.edit_lock.user_name, self.edit_lock.host_name)
+        fresh = [label for label in pending if label not in self._notified_requests]
+        if not fresh:
+            return
+        self._notified_requests.update(fresh)
+        if messagebox.askyesno(
+            APP_NAME,
+            f"{', '.join(fresh)} demande la main sur l'edition.\n\nLiberer maintenant ?",
+        ):
+            self.edit_lock.release()
+            self.status_message.set("Verrou libere a la demande d'un collegue.")
+            self.refresh_lock_banner()
+
+    def _on_close(self):
+        try:
+            if self.edit_lock and self.edit_lock.holds_lock():
+                self.edit_lock.release()
+        finally:
+            self.root.destroy()
+
+    def _begin_edit(self) -> bool:
+        """Prend le verrou si necessaire. Retourne False si l'edition est impossible."""
+        if not self.repository or not self.edit_lock:
+            return False
+
+        if self.edit_lock.holds_lock():
+            self._auto_lock_stack.append(False)
+            return True
+
+        state = self.edit_lock.read_state()
+        force = False
+        if not state.is_free:
+            if not state.is_stale():
+                self._offer_lock_request(state)
+                self.refresh_lock_banner()
+                return False
+            if not messagebox.askyesno(
+                APP_NAME,
+                f"Le verrou est detenu par {state.holder_label()} mais inactif depuis "
+                f"{format_datetime_display(state.heartbeat or state.acquired_at)}.\n\n"
+                "Reprendre la main ?",
+            ):
+                return False
+            force = True
+
+        if not self.edit_lock.acquire("auto", force=force):
+            messagebox.showinfo(
+                APP_NAME,
+                "Un autre poste vient de prendre la main. Reessayez dans quelques instants.",
+            )
+            self.refresh_lock_banner()
+            return False
+
+        self._auto_lock_stack.append(True)
+        self.refresh_lock_banner()
+        return True
+
+    def _end_edit(self) -> None:
+        if not self._auto_lock_stack:
+            return
+        acquired_here = self._auto_lock_stack.pop()
+        if acquired_here and self.edit_lock and self.edit_lock.mode == "auto":
+            self.edit_lock.release()
+        self.refresh_lock_banner()
+
+    def _lock_guarded_validator(
+        self,
+        entity_type: str,
+        entity_id: str,
+        expected_updated_at: str | None,
+        extra=None,
+    ):
+        """Valide le verrou et la fraicheur de la fiche sans fermer le formulaire.
+
+        RecordDialog garde la boite ouverte et la saisie intacte quand une ValueError
+        est levee : c'est le seul endroit ou l'utilisateur ne perd pas son travail.
+        """
+
+        def validator(payload: dict) -> None:
+            if self.edit_lock and not self.edit_lock.holds_lock():
+                state = self.edit_lock.read_state()
+                holder = state.holder_label() or "un autre poste"
+                raise ValueError(
+                    f"{holder} a pris la main sur l'edition. Votre saisie est conservee: "
+                    "reprenez la main puis enregistrez de nouveau."
+                )
+            if self.repository and entity_id and expected_updated_at is not None:
+                current = self.repository.read_updated_at(entity_type, entity_id)
+                if current is None:
+                    raise ValueError("Cette fiche a ete supprimee par un autre poste.")
+                if current != expected_updated_at:
+                    raise ValueError(
+                        f"Cette fiche a ete modifiee le {format_datetime_display(current)} "
+                        "depuis l'ouverture du formulaire. Annulez, actualisez, puis recommencez."
+                    )
+            if extra:
+                extra(payload)
+
+        return validator
 
     def _periodic_refresh(self):
         try:

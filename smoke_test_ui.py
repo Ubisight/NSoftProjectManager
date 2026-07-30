@@ -6,6 +6,7 @@ from datetime import date, timedelta
 
 import nsoft_project_manager.app as app_module
 from nsoft_project_manager.config import AppConfig
+from nsoft_project_manager.editlock import EditLock
 from nsoft_project_manager.forms import RecordDialog
 from nsoft_project_manager.storage import format_date_display
 
@@ -212,6 +213,40 @@ def run() -> None:
         app.tasks_tree.tree.selection_set(existing_task["task_id"])
         expected_start = format_date_display(existing_task["start_date"])
         assert read_dialog_entry(root, app.edit_task, "Date de debut") == expected_start
+
+        app_module.messagebox.askyesno = lambda *args, **kwargs: False
+        app_module.messagebox.showinfo = lambda *args, **kwargs: None
+
+        assert app.edit_lock is not None
+        app.refresh_lock_banner()
+        assert app.lock_button.cget("text") == "Prendre la main"
+        assert "libre" in app.lock_status_message.get().lower()
+
+        app.toggle_edit_lock()
+        assert app.edit_lock.holds_lock() is True
+        assert app.lock_button.cget("text") == "Liberer la main"
+        assert "vous avez la main" in app.lock_status_message.get().lower()
+
+        app.toggle_edit_lock()
+        assert app.edit_lock.holds_lock() is False
+        assert app.lock_button.cget("text") == "Prendre la main"
+
+        # Un autre poste prend la main : l'application passe en lecture seule et
+        # add_project doit rendre la main sans ouvrir de formulaire.
+        other = EditLock(data_folder, "Marie", host_name="PC-MARIE")
+        assert other.acquire("manuel") is True
+        app.refresh_lock_banner()
+        assert app.lock_button.cget("text") == "Demander la main"
+        assert "Marie (PC-MARIE)" in app.lock_status_message.get()
+        assert app._begin_edit() is False
+
+        other.release()
+        app.refresh_lock_banner()
+        assert app.lock_button.cget("text") == "Prendre la main"
+        assert app._begin_edit() is True
+        assert app.edit_lock.holds_lock() is True
+        app._end_edit()
+        assert app.edit_lock.holds_lock() is False
 
         root.destroy()
 
