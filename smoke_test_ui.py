@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import tkinter as tk
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import nsoft_project_manager.app as app_module
 from nsoft_project_manager.config import AppConfig
@@ -47,6 +49,139 @@ def read_dialog_entry(root, opener, label_text):
     root.after(50, inspect)
     opener()
     return captured.get("value")
+
+
+def check_lock_guarded_validator(app, data_folder, project) -> None:
+    """Couvre le filet du moment de l'enregistrement (on_validate du RecordDialog).
+
+    La boite de dialogue etant modale, ce validateur est le seul endroit ou la main
+    peut etre reprise sans perdre la saisie : il doit la proposer, et refuser
+    honnetement quand la reprise est impossible ou refusee.
+    """
+    askyesno_calls = []
+    answers = []
+    previous_askyesno = app_module.messagebox.askyesno
+
+    def recording_askyesno(*args, **kwargs):
+        message = args[1] if len(args) > 1 else kwargs.get("message", "")
+        askyesno_calls.append({"message": message, "parent": kwargs.get("parent")})
+        return answers.pop(0) if answers else False
+
+    app_module.messagebox.askyesno = recording_askyesno
+    try:
+        lock_path = Path(data_folder) / "edition.lock"
+        project_id = project["project_id"]
+        fresh_stamp = app.repository.read_updated_at("project", project_id)
+
+        # 1. Un autre poste actif detient la main et la reprise est refusee :
+        #    le validateur doit avoir propose la reprise, puis refuser d'enregistrer
+        #    sans promettre que la saisie est conservee ailleurs que dans la boite.
+        if app.edit_lock.holds_lock():
+            app.edit_lock.release()
+        foreign = EditLock(data_folder, "Marie", host_name="PC-MARIE")
+        assert foreign.acquire("manuel") is True
+
+        validator = app._lock_guarded_validator("project", project_id, fresh_stamp)
+        askyesno_calls.clear()
+        answers.append(False)
+        try:
+            validator({})
+        except ValueError as exc:
+            refusal = str(exc)
+        else:
+            raise AssertionError("ValueError attendue quand la main est ailleurs")
+
+        assert len(askyesno_calls) == 1
+        assert "Marie (PC-MARIE)" in askyesno_calls[0]["message"]
+        assert "conservee" not in refusal
+        assert "n'a pas pu etre reprise" in refusal
+        assert "reste ouvert" in refusal
+        assert foreign.holds_lock() is True
+
+        # 2. Meme situation mais le poste detenteur est inactif et la reprise est
+        #    acceptee : l'enregistrement doit pouvoir continuer.
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+        stale = (datetime.now() - timedelta(seconds=4000)).strftime("%Y-%m-%d %H:%M:%S")
+        payload["heartbeat"] = stale
+        payload["acquired_at"] = stale
+        lock_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        askyesno_calls.clear()
+        answers.append(True)
+        validator({})  # ne doit pas lever
+        assert len(askyesno_calls) == 1
+        assert app.edit_lock.holds_lock() is True
+        assert foreign.holds_lock() is False
+
+        # 3. Verrou en main mais fiche modifiee entre-temps : refus, sans proposer
+        #    de reprise (la logique de fraicheur reste inchangee).
+        askyesno_calls.clear()
+        stale_validator = app._lock_guarded_validator(
+            "project", project_id, "2020-01-01 00:00:00"
+        )
+        try:
+            stale_validator({})
+        except ValueError as exc:
+            conflict_message = str(exc)
+        else:
+            raise AssertionError("ValueError attendue sur un updated_at perime")
+        assert askyesno_calls == []
+        assert "modifiee" in conflict_message
+
+        # 4. Fiche supprimee par un autre poste : message dedie.
+        missing_validator = app._lock_guarded_validator(
+            "project", "PRJ-INCONNU", "2020-01-01 00:00:00"
+        )
+        try:
+            missing_validator({})
+        except ValueError as exc:
+            assert "supprimee" in str(exc)
+        else:
+            raise AssertionError("ValueError attendue sur une fiche supprimee")
+
+        app.edit_lock.release()
+    finally:
+        app_module.messagebox.askyesno = previous_askyesno
+
+
+def check_unknown_lock_banner(app, data_folder) -> None:
+    """Un edition.lock illisible doit etre annonce comme tel, pas comme un verrou libre."""
+    lock_path = Path(data_folder) / "edition.lock"
+    previous_showwarning = app_module.messagebox.showwarning
+    warnings = []
+
+    def recording_showwarning(*args, **kwargs):
+        warnings.append(args[1] if len(args) > 1 else kwargs.get("message", ""))
+
+    app_module.messagebox.showwarning = recording_showwarning
+    try:
+        lock_path.write_text('{"holder_user": "Marie", "claim', encoding="utf-8")
+        app.refresh_lock_banner()
+        assert "illisible" in app.lock_status_message.get()
+        assert app.lock_button.cget("text") == "Reessayer"
+
+        # Aucune edition ne doit demarrer sur un etat de verrou inconnu.
+        assert app._begin_edit() is False
+        assert len(warnings) == 1
+        assert app._auto_lock_stack == []
+    finally:
+        app_module.messagebox.showwarning = previous_showwarning
+        if lock_path.exists():
+            lock_path.unlink()
+        app.refresh_lock_banner()
+
+
+def check_empty_start_date_stays_empty(root, app) -> None:
+    """Le pre-remplissage a la date du jour ne doit jamais ecraser une valeur vide."""
+    project = app.repository.upsert_project(
+        {"name": "Projet sans date de debut", "status": "A faire", "start_date": ""},
+        "Test",
+    )
+    app.refresh_all()
+    root.update_idletasks()
+    app.projects_tree.tree.selection_set(project["project_id"])
+    assert read_dialog_entry(root, app.edit_project, "Date de debut") == ""
+    app.projects_tree.tree.selection_remove(*app.projects_tree.tree.selection())
 
 
 def run() -> None:
@@ -306,6 +441,10 @@ def run() -> None:
         assert app.edit_lock.holds_lock() is True
         app._end_edit()
         assert app.edit_lock.holds_lock() is False
+
+        check_lock_guarded_validator(app, data_folder, first_project_row)
+        check_unknown_lock_banner(app, data_folder)
+        check_empty_start_date_stays_empty(root, app)
 
         root.destroy()
 

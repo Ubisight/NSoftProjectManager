@@ -8,7 +8,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .config import APP_NAME, AppConfig, load_config, save_config
-from .editlock import HEARTBEAT_SECONDS, EditLock
+from .editlock import HEARTBEAT_LOCK_TIMEOUT_SECONDS, HEARTBEAT_SECONDS, EditLock
 from .forms import RecordDialog
 from .storage import (
     ConflictError,
@@ -851,12 +851,17 @@ class ProjectManagerApp:
             self.repository = CsvRepository(self.config.shared_data_folder)
             self.repository.initialize()
         except Exception as exc:
+            # Sans depot utilisable, il ne doit rester aucun depot pointant sur le
+            # nouveau dossier alors que le verrou pointe encore sur l'ancien.
+            self.repository = None
             messagebox.showerror(APP_NAME, f"Impossible d'initialiser le dossier partage.\n\n{exc}")
             return
 
         if self.edit_lock is not None:
             self.edit_lock.release()
         self.edit_lock = EditLock(self.config.shared_data_folder, self.config.user_name)
+        # Les prises automatiques en cours concernaient l'ancien verrou.
+        self._auto_lock_stack = []
         self._notified_requests = set()
 
         self.subtitle_label.configure(
@@ -1799,8 +1804,15 @@ class ProjectManagerApp:
         if not self._begin_edit():
             return
         try:
-            self.repository.delete_project(project["project_id"], self.config.user_name)
+            self.repository.delete_project(
+                project["project_id"],
+                self.config.user_name,
+                expected_updated_at=project.get("updated_at", ""),
+            )
             self.status_message.set("Projet supprime.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
             self.refresh_all()
         finally:
             self._end_edit()
@@ -1872,8 +1884,15 @@ class ProjectManagerApp:
         if not self._begin_edit():
             return
         try:
-            self.repository.delete_task(task["task_id"], self.config.user_name)
+            self.repository.delete_task(
+                task["task_id"],
+                self.config.user_name,
+                expected_updated_at=task.get("updated_at", ""),
+            )
             self.status_message.set("Tache supprimee.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
             self.refresh_all()
         finally:
             self._end_edit()
@@ -1929,8 +1948,15 @@ class ProjectManagerApp:
         if not self._begin_edit():
             return
         try:
-            self.repository.delete_employee(employee["employee_id"], self.config.user_name)
+            self.repository.delete_employee(
+                employee["employee_id"],
+                self.config.user_name,
+                expected_updated_at=employee.get("updated_at", ""),
+            )
             self.status_message.set("Collaborateur supprime.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
             self.refresh_all()
         finally:
             self._end_edit()
@@ -1945,7 +1971,8 @@ class ProjectManagerApp:
                     "event_type": "Indisponibilite",
                     "start_date": selected_date,
                     "end_date": selected_date,
-                }
+                },
+                is_new=True,
             )
             if not data:
                 return
@@ -1968,7 +1995,8 @@ class ProjectManagerApp:
                     "event_type": "Rendez-vous entreprise",
                     "start_date": selected_date,
                     "end_date": selected_date,
-                }
+                },
+                is_new=True,
             )
             if not data:
                 return
@@ -2016,8 +2044,15 @@ class ProjectManagerApp:
         if not self._begin_edit():
             return
         try:
-            self.repository.delete_event(event["event_id"], self.config.user_name)
+            self.repository.delete_event(
+                event["event_id"],
+                self.config.user_name,
+                expected_updated_at=event.get("updated_at", ""),
+            )
             self.status_message.set("Evenement supprime.")
+            self.refresh_all()
+        except ConflictError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
             self.refresh_all()
         finally:
             self._end_edit()
@@ -2863,7 +2898,7 @@ class ProjectManagerApp:
         )
         return dialog.result
 
-    def _show_event_dialog(self, initial: dict | None = None) -> dict | None:
+    def _show_event_dialog(self, initial: dict | None = None, is_new: bool = False) -> dict | None:
         employee_choices = [("", "Aucun collaborateur")] + [
             (item["employee_id"], item["name"]) for item in self.employees if item.get("active", "Oui") == "Oui"
         ]
@@ -2891,7 +2926,7 @@ class ProjectManagerApp:
                 (initial or {}).get("updated_at") if initial else None,
                 extra=self._validate_event_payload,
             ),
-            primary_text="Enregistrer l'evenement",
+            primary_text="Enregistrer l'evenement" if is_new else "Enregistrer les modifications",
             hint_text="Utilisez cette fiche pour alimenter le planning general de l'entreprise. Dates au format JJ/MM/YYYY.",
         )
         return dialog.result
@@ -2951,9 +2986,21 @@ class ProjectManagerApp:
             return
 
         self.lock_button.configure(state="normal")
+        # Une seule lecture du fichier partage par rafraichissement : deux lectures
+        # coutent deux allers-retours et peuvent se contredire.
         state = self.edit_lock.read_state()
 
-        if self.edit_lock.holds_lock():
+        if state.is_unknown:
+            self.lock_status_message.set(
+                "Etat du verrou illisible: edition.lock est en cours de synchronisation "
+                "ou le dossier partage est injoignable. Ne modifiez rien tant que ce "
+                "message reste affiche."
+            )
+            self.lock_button.configure(text="Reessayer")
+            self._set_lock_banner_colors("#FEE2E2", "#991B1B")
+            return
+
+        if self._state_is_mine(state):
             message = "Vous avez la main sur l'edition."
             pending = state.pending_requests(self.edit_lock.user_name, self.edit_lock.host_name)
             if pending:
@@ -2988,16 +3035,40 @@ class ProjectManagerApp:
         self.lock_banner.configure(bg=background)
         self.lock_banner_label.configure(bg=background, fg=foreground)
 
+    def _state_is_mine(self, state) -> bool:
+        """Le verrou decrit par cet etat est-il le notre ? (sans relire le fichier)"""
+        if not self.edit_lock or not self.edit_lock.claim_id:
+            return False
+        return state.claim_id == self.edit_lock.claim_id
+
+    def _refresh_lock_banner_safe(self) -> None:
+        """Rafraichissement d'affichage qui ne doit jamais faire echouer un appelant."""
+        try:
+            self.refresh_lock_banner()
+        except Exception:
+            pass
+
     def toggle_edit_lock(self):
         if not self.edit_lock:
             return
-        if self.edit_lock.holds_lock():
+
+        state = self.edit_lock.read_state()
+        if state.is_unknown:
+            messagebox.showwarning(
+                APP_NAME,
+                "L'etat du verrou n'a pas pu etre lu. Le fichier edition.lock est "
+                "peut-etre en cours de synchronisation, ou le dossier partage est "
+                "injoignable.\n\nReessayez dans quelques instants.",
+            )
+            self.refresh_lock_banner()
+            return
+
+        if self._state_is_mine(state):
             self.edit_lock.release()
             self.status_message.set("Verrou libere.")
             self.refresh_lock_banner()
             return
 
-        state = self.edit_lock.read_state()
         if state.is_free:
             if self.edit_lock.acquire("manuel"):
                 self.status_message.set("Vous avez la main sur l'edition.")
@@ -3035,9 +3106,19 @@ class ProjectManagerApp:
     def _heartbeat_tick(self):
         try:
             if self.edit_lock and self.edit_lock.holds_lock():
-                state = self.edit_lock.beat()
+                # Delai d'attente court : ce code tourne sur le thread Tk, un
+                # dossier Proton fige ne doit pas geler l'interface.
+                state = self.edit_lock.beat(
+                    timeout_seconds=HEARTBEAT_LOCK_TIMEOUT_SECONDS
+                )
                 self._notify_pending_requests(state)
             self.refresh_lock_banner()
+        except (TimeoutError, OSError):
+            self.lock_status_message.set(
+                "Dossier partage injoignable: l'etat du verrou n'a pas pu etre "
+                "rafraichi. Ne modifiez rien tant que ce message reste affiche."
+            )
+            self._set_lock_banner_colors("#FEE2E2", "#991B1B")
         finally:
             self.root.after(HEARTBEAT_SECONDS * 1000, self._heartbeat_tick)
 
@@ -3070,11 +3151,22 @@ class ProjectManagerApp:
         if not self.repository or not self.edit_lock:
             return False
 
-        if self.edit_lock.holds_lock():
+        state = self.edit_lock.read_state()
+        if state.is_unknown:
+            messagebox.showwarning(
+                APP_NAME,
+                "L'etat du verrou n'a pas pu etre lu: edition.lock est peut-etre en "
+                "cours de synchronisation, ou le dossier partage est injoignable.\n\n"
+                "Modification impossible pour l'instant. Reessayez dans quelques "
+                "instants.",
+            )
+            self._refresh_lock_banner_safe()
+            return False
+
+        if self._state_is_mine(state):
             self._auto_lock_stack.append(False)
             return True
 
-        state = self.edit_lock.read_state()
         force = False
         if not state.is_free:
             if not state.is_stale():
@@ -3094,7 +3186,9 @@ class ProjectManagerApp:
             return False
 
         self._auto_lock_stack.append(True)
-        self.refresh_lock_banner()
+        # Une erreur d'affichage ne doit pas sortir d'ici : l'appelant n'aurait
+        # jamais atteint son try/finally et le verrou resterait pris.
+        self._refresh_lock_banner_safe()
         return True
 
     def _end_edit(self) -> None:
@@ -3105,6 +3199,59 @@ class ProjectManagerApp:
             self.edit_lock.release()
         self.refresh_lock_banner()
 
+    def _dialog_parent(self):
+        """Fenetre modale active, pour empiler les boites au-dessus du formulaire."""
+        try:
+            current = self.root.grab_current()
+        except tk.TclError:
+            current = None
+        return current or self.root
+
+    def _offer_inline_lock_retake(self) -> bool:
+        """Propose de reprendre la main sans fermer le formulaire ouvert.
+
+        Retourne True si la main est de nouveau a ce poste et que l'enregistrement
+        peut se poursuivre.
+        """
+        if not self.edit_lock:
+            return False
+
+        state = self.edit_lock.read_state()
+        if state.is_unknown:
+            return False
+
+        if state.is_free:
+            question = (
+                "La main sur l'edition n'est plus detenue par ce poste.\n\n"
+                "Reprendre la main et enregistrer maintenant ?"
+            )
+            force = False
+        else:
+            holder = state.holder_label() or "un autre poste"
+            if state.is_stale():
+                question = (
+                    f"{holder} detient la main mais son poste est inactif depuis "
+                    f"{format_datetime_display(state.heartbeat or state.acquired_at)}.\n\n"
+                    "Reprendre la main et enregistrer maintenant ?"
+                )
+                force = True
+            else:
+                question = (
+                    f"{holder} a pris la main sur l'edition.\n\n"
+                    "Tenter de reprendre la main et enregistrer maintenant ?"
+                )
+                force = False
+
+        if not messagebox.askyesno(APP_NAME, question, parent=self._dialog_parent()):
+            return False
+
+        # On conserve le mode courant : une prise "auto" reste liberee par
+        # _end_edit a la fermeture du formulaire, une prise "manuel" reste tenue.
+        if not self.edit_lock.acquire(self.edit_lock.mode or "auto", force=force):
+            return False
+        self._refresh_lock_banner_safe()
+        return True
+
     def _lock_guarded_validator(
         self,
         entity_type: str,
@@ -3114,18 +3261,20 @@ class ProjectManagerApp:
     ):
         """Valide le verrou et la fraicheur de la fiche sans fermer le formulaire.
 
-        RecordDialog garde la boite ouverte et la saisie intacte quand une ValueError
-        est levee : c'est le seul endroit ou l'utilisateur ne perd pas son travail.
+        RecordDialog garde la boite ouverte et la saisie affichee quand une ValueError
+        est levee. La boite etant modale (grab_set), la barre du haut est inaccessible
+        tant qu'elle est ouverte : la reprise de main est donc proposee ici meme.
         """
 
         def validator(payload: dict) -> None:
             if self.edit_lock and not self.edit_lock.holds_lock():
-                state = self.edit_lock.read_state()
-                holder = state.holder_label() or "un autre poste"
-                raise ValueError(
-                    f"{holder} a pris la main sur l'edition. Votre saisie est conservee: "
-                    "reprenez la main puis enregistrez de nouveau."
-                )
+                if not self._offer_inline_lock_retake():
+                    raise ValueError(
+                        "La main sur l'edition n'est plus a ce poste et n'a pas pu "
+                        "etre reprise. Rien n'a ete enregistre. Le formulaire reste "
+                        "ouvert: copiez votre texte avant de le fermer, puis reprenez "
+                        "la main et ressaisissez."
+                    )
             if self.repository and entity_id and expected_updated_at is not None:
                 current = self.repository.read_updated_at(entity_type, entity_id)
                 if current is None:
