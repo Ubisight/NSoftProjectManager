@@ -121,20 +121,30 @@ class EditLock:
     def acquire(self, mode: str = "auto", force: bool = False) -> bool:
         with FileLock(self.mutex_path):
             state = self.read_state()
-            if not state.is_free and state.claim_id != self.claim_id:
+            same_holder = bool(self.claim_id) and state.claim_id == self.claim_id
+            if not state.is_free and not same_holder:
                 if not force and not state.is_stale():
                     return False
             claim_id = uuid.uuid4().hex
             timestamp = now_iso()
+            if same_holder:
+                # Meme session en cours : on rafraichit sans perdre les demandes
+                # deposees entre-temps par un autre poste.
+                acquired_at = state.acquired_at or timestamp
+                requests = list(state.requests or [])
+            else:
+                # Nouvelle prise (verrou libre, perime, ou forcee) : etat propre.
+                acquired_at = timestamp
+                requests = []
             self._write(
                 LockState(
                     holder_user=self.user_name,
                     holder_host=self.host_name,
                     claim_id=claim_id,
                     mode=mode,
-                    acquired_at=timestamp,
+                    acquired_at=acquired_at,
                     heartbeat=timestamp,
-                    requests=[],
+                    requests=requests,
                 )
             )
             self.claim_id = claim_id

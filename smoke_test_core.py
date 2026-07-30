@@ -139,6 +139,26 @@ def test_lock_requests() -> None:
         assert marie.read_state().is_free is True
 
 
+def test_lock_reacquire_preserves_requests() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
+        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
+        luc = EditLock(folder, "Luc", host_name="PC-LUC")
+
+        marie.acquire("manuel")
+        luc.request()
+        assert marie.read_state().pending_requests("Marie", "PC-MARIE") == ["Luc (PC-LUC)"]
+
+        # Marie re-acquiert (meme detenteur) : la demande en attente doit survivre.
+        assert marie.acquire("manuel") is True
+        assert marie.read_state().pending_requests("Marie", "PC-MARIE") == ["Luc (PC-LUC)"]
+
+        marie.release()
+
+        # Une vraie prise de controle (verrou libre) doit repartir d'une file vide.
+        assert luc.acquire("auto") is True
+        assert luc.read_state().pending_requests("Luc", "PC-LUC") == []
+
+
 def test_lock_heartbeat_refreshes() -> None:
     with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
         marie = EditLock(folder, "Marie", host_name="PC-MARIE")
@@ -164,6 +184,7 @@ def run() -> None:
     test_lock_acquire_and_release()
     test_lock_takeover_when_stale()
     test_lock_requests()
+    test_lock_reacquire_preserves_requests()
     test_lock_heartbeat_refreshes()
     test_lock_state_defaults()
 
