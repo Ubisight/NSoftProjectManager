@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 
+from nsoft_project_manager.editlock import EditLock, LockState
 from nsoft_project_manager.storage import (
     ConflictError,
     CsvRepository,
@@ -78,11 +79,93 @@ def test_creation_ignores_expected_updated_at() -> None:
         assert created["task_id"]
 
 
+def test_lock_acquire_and_release() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
+        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
+        luc = EditLock(folder, "Luc", host_name="PC-LUC")
+
+        assert marie.read_state().is_free is True
+        assert marie.holds_lock() is False
+
+        assert marie.acquire("auto") is True
+        assert marie.holds_lock() is True
+
+        state = luc.read_state()
+        assert state.is_free is False
+        assert state.holder_user == "Marie"
+        assert state.holder_host == "PC-MARIE"
+        assert state.holder_label() == "Marie (PC-MARIE)"
+        assert luc.acquire("auto") is False
+        assert luc.holds_lock() is False
+
+        marie.release()
+        assert marie.holds_lock() is False
+        assert luc.read_state().is_free is True
+        assert luc.acquire("manuel") is True
+        assert luc.read_state().mode == "manuel"
+
+
+def test_lock_takeover_when_stale() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
+        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
+        luc = EditLock(folder, "Luc", host_name="PC-LUC")
+
+        marie.acquire("manuel")
+        state = luc.read_state()
+        assert state.is_stale() is False
+        assert state.is_stale(datetime.now() + timedelta(seconds=400)) is True
+
+        assert luc.acquire("auto") is False
+        assert luc.acquire("auto", force=True) is True
+        assert luc.holds_lock() is True
+        # Marie a perdu la main sans le savoir : son claim_id ne correspond plus.
+        assert marie.holds_lock() is False
+
+
+def test_lock_requests() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
+        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
+        luc = EditLock(folder, "Luc", host_name="PC-LUC")
+
+        marie.acquire("manuel")
+        luc.request()
+        luc.request()
+
+        state = marie.beat()
+        assert state.pending_requests("Marie", "PC-MARIE") == ["Luc (PC-LUC)"]
+        assert state.holder_user == "Marie"
+
+        marie.release()
+        assert marie.read_state().is_free is True
+
+
+def test_lock_heartbeat_refreshes() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
+        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
+        marie.acquire("manuel")
+        first = marie.read_state().heartbeat
+        assert first
+        state = marie.beat()
+        assert state.heartbeat >= first
+
+
+def test_lock_state_defaults() -> None:
+    empty = LockState()
+    assert empty.is_free is True
+    assert empty.is_stale() is False
+    assert empty.holder_label() == ""
+
+
 def run() -> None:
     test_split_and_join_ids()
     test_parse_timestamp()
     test_conflict_detection()
     test_creation_ignores_expected_updated_at()
+    test_lock_acquire_and_release()
+    test_lock_takeover_when_stale()
+    test_lock_requests()
+    test_lock_heartbeat_refreshes()
+    test_lock_state_defaults()
 
 
 if __name__ == "__main__":
