@@ -8,7 +8,9 @@ dossier Proton Drive partage comme espace de donnees.
 Application desktop Windows pour:
 
 - gerer plusieurs projets en parallele
-- affecter des taches aux collaborateurs
+- affecter une tache a un ou plusieurs collaborateurs, et un projet a un ou plusieurs responsables
+- pre-remplir la date de debut a la date du jour lors d'une creation
+- reserver l'edition a un seul poste a la fois grace a un verrou partage
 - creer des jalons
 - gerer plusieurs dependances par tache avec une selection simple, sans touche `Ctrl`
 - suivre les echeances et les blocages
@@ -32,6 +34,7 @@ Les donnees sont enregistrees dans le dossier partage choisi par l'utilisateur:
 - `company_events.csv`
 - `activity_log.csv`
 - `meta.json`
+- `edition.lock`
 
 Les dates sont saisies et affichees au format `JJ/MM/YYYY`.
 
@@ -41,11 +44,31 @@ Le chemin du dossier partage est memorise sur chaque PC dans la configuration lo
 Le bouton `Enregistrer` cree une sauvegarde dans le sous-dossier `sauvegardes_nsoft`
 sans redemander le chemin.
 
+## Verrou d'edition
+
+Un fichier `edition.lock` place dans le dossier partage indique quel poste detient
+le droit de modifier les donnees. Les autres postes restent en lecture seule.
+
+- L'ouverture d'un formulaire prend le verrou automatiquement et le rend a la fermeture.
+- Le bouton `Prendre la main` de la barre du haut conserve le verrou pour une session
+  d'edition plus longue. Il devient `Liberer la main` une fois le verrou detenu.
+- Quand un collegue detient le verrou, le bouton devient `Demander la main`. Le detenteur
+  recoit la demande dans les vingt secondes et peut liberer d'un clic.
+- Un verrou dont le poste ne donne plus signe de vie pendant cinq minutes peut etre repris,
+  apres confirmation.
+- Le verrou est libere a la fermeture de l'application.
+
 ## Limite importante
 
 Ce mode de stockage est pratique pour un MVP et pour de petits volumes, mais il ne remplace pas un vrai serveur multi-utilisateur.
 
 Si plusieurs postes modifient les memes fichiers exactement au meme moment, `Proton Drive` peut encore produire des conflits de synchronisation.
+
+Le verrou d'edition est consultatif. `Proton Drive` synchronise un dossier avec un delai
+et n'offre aucune primitive d'exclusion mutuelle : deux postes peuvent theoriquement prendre
+le verrou dans la meme fenetre de synchronisation. Le logiciel verifie donc aussi, au moment
+d'enregistrer, que la fiche n'a pas ete modifiee entre-temps, et refuse l'ecriture le cas
+echeant. Ces deux mecanismes reduisent fortement le risque, sans le supprimer.
 
 ## Lancement
 
