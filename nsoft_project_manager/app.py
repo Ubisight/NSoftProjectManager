@@ -14,6 +14,7 @@ from .storage import (
     ConflictError,
     CsvRepository,
     EVENT_TYPES,
+    MetaUnavailableError,
     PROJECT_STATUSES,
     TASK_TYPES,
     TASK_PRIORITIES,
@@ -21,6 +22,7 @@ from .storage import (
     format_date_display,
     format_datetime_display,
     normalize_date_input,
+    parse_app_version,
     parse_date,
     split_ids,
 )
@@ -150,6 +152,8 @@ class ProjectManagerApp:
         self.lock_status_message = tk.StringVar(value="Verrou d'edition indisponible.")
         self._auto_lock_stack = []
         self._notified_requests = set()
+        self.version_blocked = False
+        self.required_app_version = APP_VERSION
 
         self._apply_style()
         self._build_shell()
@@ -870,6 +874,7 @@ class ProjectManagerApp:
                 f"{self.config.shared_data_folder}"
             )
         )
+        self._check_app_version()
         self.status_message.set("Configuration chargee.")
         self.refresh_all()
 
@@ -2986,6 +2991,15 @@ class ProjectManagerApp:
             return
 
         self.lock_button.configure(state="normal")
+
+        # Le palier de version prime sur l'etat du verrou : inutile d'annoncer une
+        # edition possible a un poste qui n'a plus le droit d'ecrire.
+        if self.version_blocked:
+            self.lock_status_message.set(self._version_block_message())
+            self.lock_button.configure(text="Verifier la version")
+            self._set_lock_banner_colors("#FEE2E2", "#991B1B")
+            return
+
         # Une seule lecture du fichier partage par rafraichissement : deux lectures
         # coutent deux allers-retours et peuvent se contredire.
         state = self.edit_lock.read_state()
@@ -3031,6 +3045,45 @@ class ProjectManagerApp:
 
         self.lock_status_message.set(message)
 
+    def _check_app_version(self, notify: bool = True) -> None:
+        """Compare cette version au palier memorise dans le dossier partage.
+
+        Le dossier retient la version la plus recente qui l'a ouvert : des qu'un
+        poste est mis a jour, les postes restes en arriere passent en lecture
+        seule au lieu d'ecrire dans un format qu'ils ne savent plus produire.
+        """
+        was_blocked = self.version_blocked
+        self.version_blocked = False
+        self.required_app_version = APP_VERSION
+        if not self.repository:
+            return
+
+        try:
+            required = self.repository.sync_min_app_version(APP_VERSION)
+        except (MetaUnavailableError, OSError, TimeoutError):
+            # Palier inconnu : on refuse d'ecrire plutot que de supposer.
+            self.version_blocked = True
+            self.required_app_version = ""
+        else:
+            self.required_app_version = required
+            self.version_blocked = parse_app_version(APP_VERSION) < parse_app_version(required)
+
+        if self.version_blocked and notify and not was_blocked:
+            messagebox.showwarning(APP_NAME, self._version_block_message())
+
+    def _version_block_message(self) -> str:
+        if not self.required_app_version:
+            return (
+                "Lecture seule: la version requise par l'equipe n'a pas pu etre lue. "
+                "meta.json est en cours de synchronisation ou le dossier partage est "
+                "injoignable. Reessayez dans quelques instants."
+            )
+        return (
+            f"Lecture seule: cette version ({APP_VERSION}) est plus ancienne que celle "
+            f"utilisee par l'equipe ({self.required_app_version}). Installez la derniere "
+            "version pour pouvoir modifier les donnees."
+        )
+
     def _set_lock_banner_colors(self, background: str, foreground: str) -> None:
         self.lock_banner.configure(bg=background)
         self.lock_banner_label.configure(bg=background, fg=foreground)
@@ -3050,6 +3103,15 @@ class ProjectManagerApp:
 
     def toggle_edit_lock(self):
         if not self.edit_lock:
+            return
+
+        # Bloque par la version, le bouton relit le palier au lieu de prendre le
+        # verrou : "Verifier la version" ne doit pas signifier "prendre la main".
+        if self.version_blocked:
+            self._check_app_version()
+            self.refresh_lock_banner()
+            if not self.version_blocked:
+                self.status_message.set("Version a jour, edition de nouveau possible.")
             return
 
         state = self.edit_lock.read_state()
@@ -3149,6 +3211,11 @@ class ProjectManagerApp:
     def _begin_edit(self) -> bool:
         """Prend le verrou si necessaire. Retourne False si l'edition est impossible."""
         if not self.repository or not self.edit_lock:
+            return False
+
+        # Avant toute prise de verrou : un poste en retard ne doit rien ecrire.
+        if self.version_blocked:
+            messagebox.showwarning(APP_NAME, self._version_block_message())
             return False
 
         state = self.edit_lock.read_state()
@@ -3292,6 +3359,10 @@ class ProjectManagerApp:
     def _periodic_refresh(self):
         try:
             if self.repository:
+                # Un collegue peut installer une version plus recente en cours de
+                # session : sans cette relecture, ce poste continuerait d'ecrire
+                # jusqu'a son prochain demarrage.
+                self._check_app_version()
                 self.refresh_all()
         finally:
             self.root.after(30000, self._periodic_refresh)

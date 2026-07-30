@@ -90,6 +90,7 @@ EMPLOYEES_FILE = "employees.csv"
 EVENTS_FILE = "company_events.csv"
 ACTIVITY_FILE = "activity_log.csv"
 LOCK_FILE = ".nsoft.lock"
+MIN_APP_VERSION_KEY = "min_app_version"
 
 PROJECT_STATUSES = ["A faire", "En cours", "Bloque", "En validation", "Termine"]
 TASK_STATUSES = ["A faire", "En cours", "Bloque", "En validation", "Termine"]
@@ -164,6 +165,28 @@ def join_ids(ids) -> str:
         if value and value not in ordered:
             ordered.append(value)
     return ",".join(ordered)
+
+
+def parse_app_version(raw: str) -> tuple[int, int, int]:
+    """Version applicative en triplet comparable numeriquement.
+
+    Une comparaison de chaines classerait `0.10.0` avant `0.3.0`.
+    """
+    parts = []
+    for chunk in (raw or "").strip().split(".")[:3]:
+        digits = ""
+        for character in chunk:
+            if not character.isdigit():
+                break
+            digits += character
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
+class MetaUnavailableError(Exception):
+    """meta.json existe mais n'a pas pu etre lu : palier de version inconnu."""
 
 
 class ConflictError(Exception):
@@ -242,6 +265,61 @@ class CsvRepository:
             self.meta_path.write_text(
                 json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
             )
+
+    def _read_meta(self) -> dict:
+        """meta.json, ou {} s'il n'existe pas encore.
+
+        Un fichier present mais illisible leve : le confondre avec un fichier
+        absent ferait reecrire le palier de version a la baisse.
+        """
+        if not self.meta_path.exists():
+            return {}
+        try:
+            payload = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise MetaUnavailableError(str(exc)) from exc
+        if not isinstance(payload, dict):
+            raise MetaUnavailableError("contenu inattendu dans meta.json")
+        return payload
+
+    def _write_meta(self, payload: dict) -> None:
+        self.base_folder.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix="meta_", suffix=".tmp", dir=str(self.base_folder)
+        )
+        os.close(fd)
+        temp_path = Path(temp_name)
+        try:
+            temp_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            os.replace(temp_path, self.meta_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+
+    def sync_min_app_version(self, current_version: str) -> str:
+        """Aligne le palier de version du dossier partage et retourne le palier requis.
+
+        Le dossier retient la version la plus recente qui l'a ouvert. Un poste mis
+        a jour releve le palier pour toute l'equipe ; un poste reste en arriere le
+        lit sans jamais l'abaisser, et l'appelant le passe en lecture seule.
+        """
+        recorded = str(self._read_meta().get(MIN_APP_VERSION_KEY, "") or "")
+        if parse_app_version(current_version) <= parse_app_version(recorded):
+            return recorded
+
+        # Relecture sous verrou : deux postes peuvent relever le palier ensemble.
+        with self.locked():
+            payload = self._read_meta()
+            recorded = str(payload.get(MIN_APP_VERSION_KEY, "") or "")
+            if parse_app_version(current_version) <= parse_app_version(recorded):
+                return recorded
+            payload[MIN_APP_VERSION_KEY] = current_version
+            self._write_meta(payload)
+            return current_version
 
     def _ensure_csv(self, path: Path, fieldnames: list[str]) -> None:
         if path.exists():

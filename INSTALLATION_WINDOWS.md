@@ -58,6 +58,11 @@ plus ancienne provoque deux pertes silencieuses :
 Apres installation, verifiez sur chaque poste la version affichee dans la barre de titre du
 logiciel.
 
+A partir de la version `0.3.0`, le logiciel se protege lui-meme : le dossier partage retient
+la version la plus recente qui l'a ouvert, et un poste reste en arriere passe automatiquement
+en lecture seule au lieu d'ecrire. Un poste anterieur a `0.3.0` ignore ce garde-fou, puisqu'il
+ne le connait pas. La regle de deploiement groupe reste donc valable pour cette mise a jour.
+
 ## Reconstruction de l'executable
 
 Uniquement sur le poste de developpement :

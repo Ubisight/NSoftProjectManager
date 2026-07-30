@@ -171,6 +171,62 @@ def check_unknown_lock_banner(app, data_folder) -> None:
         app.refresh_lock_banner()
 
 
+def check_version_lock(app, data_folder) -> None:
+    """Un poste en retard sur le palier du dossier partage passe en lecture seule."""
+    meta_path = Path(data_folder) / "meta.json"
+    original_meta = meta_path.read_text(encoding="utf-8")
+    previous_showwarning = app_module.messagebox.showwarning
+    warnings = []
+
+    def recording_showwarning(*args, **kwargs):
+        warnings.append(args[1] if len(args) > 1 else kwargs.get("message", ""))
+
+    app_module.messagebox.showwarning = recording_showwarning
+    try:
+        # Au demarrage sur un dossier neuf, le palier vaut notre propre version.
+        assert app.version_blocked is False
+        assert app.required_app_version == app_module.APP_VERSION
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert payload["min_app_version"] == app_module.APP_VERSION
+
+        # Un collegue installe une version plus recente : le palier monte.
+        payload["min_app_version"] = "99.0.0"
+        meta_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        app._check_app_version()
+        assert app.version_blocked is True
+        assert app.required_app_version == "99.0.0"
+        assert len(warnings) == 1
+        assert "99.0.0" in warnings[0]
+
+        app.refresh_lock_banner()
+        assert "99.0.0" in app.lock_status_message.get()
+        assert app.lock_button.cget("text") == "Verifier la version"
+
+        # Plus aucune edition n'est possible, et surtout aucun verrou n'est pris.
+        warnings.clear()
+        lock_claim_before = app.edit_lock.read_state().claim_id
+        assert app._begin_edit() is False
+        assert len(warnings) == 1
+        assert app._auto_lock_stack == []
+        assert app.edit_lock.read_state().claim_id == lock_claim_before
+
+        # Le poste en retard ne doit pas non plus rabaisser le palier.
+        assert json.loads(meta_path.read_text(encoding="utf-8"))["min_app_version"] == "99.0.0"
+
+        # Le bouton relit le palier au lieu de prendre le verrou.
+        meta_path.write_text(original_meta, encoding="utf-8")
+        app.toggle_edit_lock()
+        assert app.version_blocked is False
+        assert app.edit_lock.holds_lock() is False
+        assert app.lock_button.cget("text") == "Prendre la main"
+    finally:
+        app_module.messagebox.showwarning = previous_showwarning
+        meta_path.write_text(original_meta, encoding="utf-8")
+        app._check_app_version()
+        app.refresh_lock_banner()
+
+
 def check_empty_start_date_stays_empty(root, app) -> None:
     """Le pre-remplissage a la date du jour ne doit jamais ecraser une valeur vide."""
     project = app.repository.upsert_project(
@@ -444,6 +500,7 @@ def run() -> None:
 
         check_lock_guarded_validator(app, data_folder, first_project_row)
         check_unknown_lock_banner(app, data_folder)
+        check_version_lock(app, data_folder)
         check_empty_start_date_stays_empty(root, app)
 
         root.destroy()

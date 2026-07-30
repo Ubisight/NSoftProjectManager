@@ -59,6 +59,26 @@ le droit de modifier les donnees. Les autres postes restent en lecture seule.
   apres confirmation.
 - Le verrou est libere a la fermeture de l'application.
 
+## Palier de version
+
+Le fichier `meta.json` du dossier partage retient, dans la cle `min_app_version`, la version
+la plus recente du logiciel qui a ouvert ce dossier.
+
+- Des qu'un poste est mis a jour, il releve ce palier pour toute l'equipe.
+- Un poste reste sur une version plus ancienne le lit et passe en lecture seule : le bandeau
+  affiche la version attendue et toute modification est refusee. La consultation, elle, reste
+  possible.
+- Le palier est relu toutes les trente secondes : un poste en retard bascule en lecture seule
+  sans avoir besoin de redemarrer.
+- Le bouton `Verifier la version` relit le palier apres l'installation de la mise a jour.
+- Si `meta.json` est illisible, le logiciel refuse aussi de modifier plutot que de supposer
+  que le palier est libre. Attendez la fin de la synchronisation `Proton Drive`.
+
+Ce mecanisme empeche un poste en retard d'ecrire dans un format qu'il ne sait plus produire,
+par exemple en ramenant `EMP-1,EMP-2` a un seul collaborateur. Il ne protege que les postes
+disposant deja de cette version : un poste anterieur a `0.3.0` ignore le palier, d'ou la
+consigne de deployer sur tous les postes en meme temps.
+
 ## Limite importante
 
 Ce mode de stockage est pratique pour un MVP et pour de petits volumes, mais il ne remplace pas un vrai serveur multi-utilisateur.

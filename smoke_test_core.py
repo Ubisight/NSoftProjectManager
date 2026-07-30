@@ -9,7 +9,9 @@ from nsoft_project_manager.editlock import EditLock, LockState
 from nsoft_project_manager.storage import (
     ConflictError,
     CsvRepository,
+    MetaUnavailableError,
     join_ids,
+    parse_app_version,
     parse_timestamp,
     split_ids,
 )
@@ -277,6 +279,65 @@ def test_lock_state_defaults() -> None:
     assert empty.holder_label() == ""
 
 
+def test_parse_app_version() -> None:
+    assert parse_app_version("0.3.0") == (0, 3, 0)
+    assert parse_app_version(" 0.3.0 ") == (0, 3, 0)
+    assert parse_app_version("0.3") == (0, 3, 0)
+    assert parse_app_version("1") == (1, 0, 0)
+    assert parse_app_version("") == (0, 0, 0)
+    assert parse_app_version("pas une version") == (0, 0, 0)
+    assert parse_app_version("1.2.3.4") == (1, 2, 3)
+    assert parse_app_version("0.3.0-beta") == (0, 3, 0)
+    # Comparaison numerique et non lexicographique : "0.10.0" vient apres "0.3.0".
+    assert parse_app_version("0.10.0") > parse_app_version("0.3.0")
+
+
+def test_min_app_version_seeds_and_raises() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_version_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+
+        # Dossier neuf : le palier prend la version du premier poste qui l'ouvre.
+        assert repository.sync_min_app_version("0.3.0") == "0.3.0"
+        # Version identique : palier inchange.
+        assert repository.sync_min_app_version("0.3.0") == "0.3.0"
+        # Poste en retard : il lit le palier, il ne l'abaisse pas.
+        assert repository.sync_min_app_version("0.2.1") == "0.3.0"
+        # Poste plus recent : il releve le palier pour toute l'equipe.
+        assert repository.sync_min_app_version("0.4.0") == "0.4.0"
+        assert repository.sync_min_app_version("0.3.0") == "0.4.0"
+
+        # Les autres cles de meta.json survivent a la mise a jour du palier.
+        payload = json.loads((Path(folder) / "meta.json").read_text(encoding="utf-8"))
+        assert payload["min_app_version"] == "0.4.0"
+        assert payload["storage_type"] == "csv"
+        assert payload["created_at"]
+
+
+def test_min_app_version_unreadable_meta() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_version_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.sync_min_app_version("0.4.0")
+
+        meta_path = Path(folder) / "meta.json"
+        corrupt = '{"min_app_version": "0.4'
+        meta_path.write_text(corrupt, encoding="utf-8")
+
+        # Un meta.json a moitie synchronise ne doit pas se lire comme "aucun palier".
+        try:
+            repository.sync_min_app_version("0.3.0")
+        except MetaUnavailableError:
+            pass
+        else:
+            raise AssertionError(
+                "MetaUnavailableError attendue sur un meta.json illisible"
+            )
+
+        # Et surtout : le palier ne doit pas avoir ete abaisse en le reecrivant.
+        assert meta_path.read_text(encoding="utf-8") == corrupt
+
+
 def run() -> None:
     test_split_and_join_ids()
     test_parse_timestamp()
@@ -289,6 +350,9 @@ def run() -> None:
     test_lock_heartbeat_refreshes()
     test_lock_read_state_fails_closed()
     test_delete_conflict()
+    test_parse_app_version()
+    test_min_app_version_seeds_and_raises()
+    test_min_app_version_unreadable_meta()
     test_lock_state_defaults()
 
 
