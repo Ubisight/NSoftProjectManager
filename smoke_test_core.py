@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import tempfile
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from nsoft_project_manager.editlock import EditLock, LockState
 from nsoft_project_manager.storage import (
@@ -121,6 +123,19 @@ def test_lock_takeover_when_stale() -> None:
         # Marie a perdu la main sans le savoir : son claim_id ne correspond plus.
         assert marie.holds_lock() is False
 
+        # Verrou reellement perime sur le disque : la reprise reste une reprise, elle
+        # exige force=True pour que la confirmation reste a la charge de l'appelant.
+        lock_path = Path(folder, "edition.lock")
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+        old = (datetime.now() - timedelta(seconds=4000)).strftime("%Y-%m-%d %H:%M:%S")
+        payload["heartbeat"] = old
+        payload["acquired_at"] = old
+        lock_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        assert marie.read_state().is_stale() is True
+        assert marie.acquire("auto") is False
+        assert marie.acquire("auto", force=True) is True
+
 
 def test_lock_requests() -> None:
     with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
@@ -169,6 +184,92 @@ def test_lock_heartbeat_refreshes() -> None:
         assert state.heartbeat >= first
 
 
+def test_lock_read_state_fails_closed() -> None:
+    """Un edition.lock illisible ne doit jamais passer pour un verrou libre."""
+    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
+        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
+        luc = EditLock(folder, "Luc", host_name="PC-LUC")
+
+        assert marie.acquire("manuel") is True
+
+        # JSON tronque, comme un fichier a moitie livre par Proton Drive.
+        Path(folder, "edition.lock").write_text(
+            '{"holder_user": "Marie", "claim_id": "abc', encoding="utf-8"
+        )
+
+        state = luc.read_state()
+        assert state.is_unknown is True
+        assert state.is_free is False
+        assert state.is_stale() is False
+        assert state.is_stale(datetime.now() + timedelta(seconds=4000)) is False
+
+        # Ni prise normale, ni prise forcee : on ne vole pas un verrou qu'on ne sait
+        # pas lire.
+        assert luc.acquire("auto") is False
+        assert luc.acquire("auto", force=True) is False
+        assert luc.holds_lock() is False
+
+        # Le detenteur lui-meme ne se croit plus detenteur, et son battement de
+        # coeur n'ecrase pas le fichier.
+        assert marie.holds_lock() is False
+        assert marie.beat().is_unknown is True
+
+        # Une demande de main n'ecrit pas non plus par-dessus l'etat inconnu.
+        luc.request()
+        assert luc.read_state().is_unknown is True
+
+        # Fichier absent = reellement libre, comportement inchange.
+        Path(folder, "edition.lock").unlink()
+        assert luc.read_state().is_free is True
+        assert luc.acquire("auto") is True
+
+
+def test_delete_conflict() -> None:
+    """La suppression doit aussi refuser un horodatage perime (filet optimiste)."""
+    with tempfile.TemporaryDirectory(prefix="nsoft_core_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+
+        project = repository.upsert_project({"name": "Projet A"}, "Marie")
+        task = repository.upsert_task(
+            {"project_id": project["project_id"], "title": "Tache A"}, "Marie"
+        )
+        employee = repository.upsert_employee({"name": "Camille"}, "Marie")
+        event = repository.upsert_event({"title": "Revue"}, "Marie")
+
+        for label, call in (
+            ("projet", lambda stamp: repository.delete_project(project["project_id"], "Luc", expected_updated_at=stamp)),
+            ("tache", lambda stamp: repository.delete_task(task["task_id"], "Luc", expected_updated_at=stamp)),
+            ("collaborateur", lambda stamp: repository.delete_employee(employee["employee_id"], "Luc", expected_updated_at=stamp)),
+            ("evenement", lambda stamp: repository.delete_event(event["event_id"], "Luc", expected_updated_at=stamp)),
+        ):
+            try:
+                call("2020-01-01 00:00:00")
+            except ConflictError:
+                pass
+            else:
+                raise AssertionError(
+                    f"ConflictError attendue a la suppression d'un(e) {label} perime(e)"
+                )
+
+        # Rien n'a ete supprime, y compris la tache du projet (cascade).
+        assert len(repository.list_projects()) == 1
+        assert len(repository.list_tasks()) == 1
+        assert len(repository.list_employees()) == 1
+        assert len(repository.list_events()) == 1
+
+        # Avec l'horodatage courant, la suppression passe et cascade sur les taches.
+        repository.delete_event(
+            event["event_id"], "Luc", expected_updated_at=event["updated_at"]
+        )
+        assert repository.list_events() == []
+        repository.delete_project(
+            project["project_id"], "Luc", expected_updated_at=project["updated_at"]
+        )
+        assert repository.list_projects() == []
+        assert repository.list_tasks() == []
+
+
 def test_lock_state_defaults() -> None:
     empty = LockState()
     assert empty.is_free is True
@@ -186,6 +287,8 @@ def run() -> None:
     test_lock_requests()
     test_lock_reacquire_preserves_requests()
     test_lock_heartbeat_refreshes()
+    test_lock_read_state_fails_closed()
+    test_delete_conflict()
     test_lock_state_defaults()
 
 

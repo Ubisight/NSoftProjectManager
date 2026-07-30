@@ -356,13 +356,16 @@ class CsvRepository:
             )
             return row
 
-    def delete_project(self, project_id: str, user_name: str) -> None:
+    def delete_project(
+        self, project_id: str, user_name: str, expected_updated_at: str | None = None
+    ) -> None:
         with self.locked():
             projects = self._read_csv(self.projects_path)
             tasks = self._read_csv(self.tasks_path)
             selected = next(
                 (row for row in projects if row["project_id"] == project_id), None
             )
+            self._ensure_no_conflict(selected, expected_updated_at)
             projects = [row for row in projects if row["project_id"] != project_id]
             tasks = [row for row in tasks if row["project_id"] != project_id]
             self._write_csv(self.projects_path, PROJECT_FIELDS, projects)
@@ -446,10 +449,13 @@ class CsvRepository:
             )
             return row
 
-    def delete_task(self, task_id: str, user_name: str) -> None:
+    def delete_task(
+        self, task_id: str, user_name: str, expected_updated_at: str | None = None
+    ) -> None:
         with self.locked():
             tasks = self._read_csv(self.tasks_path)
             selected = next((row for row in tasks if row["task_id"] == task_id), None)
+            self._ensure_no_conflict(selected, expected_updated_at)
             tasks = [row for row in tasks if row["task_id"] != task_id]
             self._write_csv(self.tasks_path, TASK_FIELDS, tasks)
             self._log_activity_locked(
@@ -500,12 +506,15 @@ class CsvRepository:
             )
             return row
 
-    def delete_employee(self, employee_id: str, user_name: str) -> None:
+    def delete_employee(
+        self, employee_id: str, user_name: str, expected_updated_at: str | None = None
+    ) -> None:
         with self.locked():
             rows = self._read_csv(self.employees_path)
             selected = next(
                 (row for row in rows if row["employee_id"] == employee_id), None
             )
+            self._ensure_no_conflict(selected, expected_updated_at)
             rows = [row for row in rows if row["employee_id"] != employee_id]
             self._write_csv(self.employees_path, EMPLOYEE_FIELDS, rows)
             self._log_activity_locked(
@@ -517,10 +526,13 @@ class CsvRepository:
                 details=(selected or {}).get("name", ""),
             )
 
-    def delete_event(self, event_id: str, user_name: str) -> None:
+    def delete_event(
+        self, event_id: str, user_name: str, expected_updated_at: str | None = None
+    ) -> None:
         with self.locked():
             rows = self._read_csv(self.events_path)
             selected = next((row for row in rows if row["event_id"] == event_id), None)
+            self._ensure_no_conflict(selected, expected_updated_at)
             rows = [row for row in rows if row["event_id"] != event_id]
             self._write_csv(self.events_path, EVENT_FIELDS, rows)
             self._log_activity_locked(
