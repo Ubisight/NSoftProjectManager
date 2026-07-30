@@ -141,6 +141,35 @@ def format_datetime_display(raw: str) -> str:
     return value
 
 
+def parse_timestamp(raw: str) -> datetime | None:
+    value = (raw or "").strip()
+    if not value:
+        return None
+    for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(value, pattern)
+        except ValueError:
+            continue
+    return None
+
+
+def split_ids(raw: str) -> list[str]:
+    return [item.strip() for item in (raw or "").split(",") if item.strip()]
+
+
+def join_ids(ids) -> str:
+    ordered = []
+    for item in ids or []:
+        value = (item or "").strip()
+        if value and value not in ordered:
+            ordered.append(value)
+    return ",".join(ordered)
+
+
+class ConflictError(Exception):
+    """Levee quand la fiche a ete modifiee par un autre poste entre-temps."""
+
+
 class FileLock:
     def __init__(self, path: Path, timeout_seconds: float = 12.0):
         self.path = path
@@ -293,13 +322,14 @@ class CsvRepository:
         rows.sort(key=lambda item: item.get("timestamp", ""), reverse=True)
         return rows[:limit]
 
-    def upsert_project(self, payload: dict, user_name: str) -> dict:
+    def upsert_project(self, payload: dict, user_name: str, expected_updated_at: str | None = None) -> dict:
         with self.locked():
             rows = self._read_csv(self.projects_path)
             existing = next(
                 (row for row in rows if row["project_id"] == payload.get("project_id")),
                 None,
             )
+            self._ensure_no_conflict(existing, expected_updated_at)
 
             timestamp = now_iso()
             if existing:
@@ -346,12 +376,13 @@ class CsvRepository:
                 details=(selected or {}).get("name", ""),
             )
 
-    def upsert_task(self, payload: dict, user_name: str) -> dict:
+    def upsert_task(self, payload: dict, user_name: str, expected_updated_at: str | None = None) -> dict:
         with self.locked():
             rows = self._read_csv(self.tasks_path)
             existing = next(
                 (row for row in rows if row["task_id"] == payload.get("task_id")), None
             )
+            self._ensure_no_conflict(existing, expected_updated_at)
 
             timestamp = now_iso()
             if existing:
@@ -381,13 +412,14 @@ class CsvRepository:
             )
             return row
 
-    def upsert_event(self, payload: dict, user_name: str) -> dict:
+    def upsert_event(self, payload: dict, user_name: str, expected_updated_at: str | None = None) -> dict:
         with self.locked():
             rows = self._read_csv(self.events_path)
             existing = next(
                 (row for row in rows if row["event_id"] == payload.get("event_id")),
                 None,
             )
+            self._ensure_no_conflict(existing, expected_updated_at)
 
             timestamp = now_iso()
             if existing:
@@ -429,7 +461,7 @@ class CsvRepository:
                 details=(selected or {}).get("title", ""),
             )
 
-    def upsert_employee(self, payload: dict, user_name: str) -> dict:
+    def upsert_employee(self, payload: dict, user_name: str, expected_updated_at: str | None = None) -> dict:
         with self.locked():
             rows = self._read_csv(self.employees_path)
             existing = next(
@@ -440,6 +472,7 @@ class CsvRepository:
                 ),
                 None,
             )
+            self._ensure_no_conflict(existing, expected_updated_at)
 
             timestamp = now_iso()
             if existing:
@@ -542,13 +575,16 @@ class CsvRepository:
             status = task.get("status", "")
             due_date = parse_date(task.get("due_date", ""))
             blocker = (task.get("blocker") or "").strip()
-            assignee_name = employee_lookup.get(task.get("assignee_id", ""), "")
+            assignee_names = [
+                employee_lookup.get(item, "")
+                for item in split_ids(task.get("assignee_id", ""))
+            ]
 
             if status != "Termine" and due_date and today <= due_date <= today + timedelta(days=7):
                 soon_tasks += 1
             if status == "Bloque" or blocker:
                 blocked_tasks += 1
-            if status != "Termine" and assignee_name and assignee_name == current_user_name:
+            if status != "Termine" and current_user_name in assignee_names:
                 my_open_tasks += 1
 
         return DashboardMetrics(
@@ -558,6 +594,35 @@ class CsvRepository:
             commercial_deadlines_soon=commercial_soon,
             my_open_tasks=my_open_tasks,
         )
+
+    def _ensure_no_conflict(self, existing: dict | None, expected_updated_at: str | None) -> None:
+        if existing is None or expected_updated_at is None:
+            return
+        current = (existing.get("updated_at") or "").strip()
+        if current == (expected_updated_at or "").strip():
+            return
+        author = (existing.get("updated_by") or "").strip()
+        detail = f" par {author}" if author else ""
+        raise ConflictError(
+            f"Cette fiche a ete modifiee{detail} le "
+            f"{format_datetime_display(current)} depuis le chargement de votre formulaire. "
+            "Actualisez avant d'enregistrer."
+        )
+
+    def read_updated_at(self, entity_type: str, entity_id: str) -> str | None:
+        targets = {
+            "project": (self.projects_path, "project_id"),
+            "task": (self.tasks_path, "task_id"),
+            "employee": (self.employees_path, "employee_id"),
+            "event": (self.events_path, "event_id"),
+        }
+        if entity_type not in targets or not entity_id:
+            return None
+        path, id_field = targets[entity_type]
+        for row in self._read_csv(path):
+            if row.get(id_field) == entity_id:
+                return (row.get("updated_at") or "").strip()
+        return None
 
     def _log_activity_locked(
         self,
