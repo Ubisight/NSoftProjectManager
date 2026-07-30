@@ -1762,13 +1762,13 @@ class ProjectManagerApp:
             self._end_edit()
 
     def edit_project(self):
+        project = self._get_selected_project()
+        if not project:
+            messagebox.showinfo(APP_NAME, "Selectionnez un projet a modifier.")
+            return
         if not self._begin_edit():
             return
         try:
-            project = self._get_selected_project()
-            if not project:
-                messagebox.showinfo(APP_NAME, "Selectionnez un projet a modifier.")
-                return
             data = self._show_project_dialog(project)
             if not data:
                 return
@@ -1787,18 +1787,18 @@ class ProjectManagerApp:
             self._end_edit()
 
     def delete_project(self):
+        project = self._get_selected_project()
+        if not project:
+            messagebox.showinfo(APP_NAME, "Selectionnez un projet a supprimer.")
+            return
+        if not messagebox.askyesno(
+            APP_NAME,
+            f"Supprimer le projet '{project.get('name', '')}' et toutes ses taches ?",
+        ):
+            return
         if not self._begin_edit():
             return
         try:
-            project = self._get_selected_project()
-            if not project:
-                messagebox.showinfo(APP_NAME, "Selectionnez un projet a supprimer.")
-                return
-            if not messagebox.askyesno(
-                APP_NAME,
-                f"Supprimer le projet '{project.get('name', '')}' et toutes ses taches ?",
-            ):
-                return
             self.repository.delete_project(project["project_id"], self.config.user_name)
             self.status_message.set("Projet supprime.")
             self.refresh_all()
@@ -1838,13 +1838,13 @@ class ProjectManagerApp:
             self._end_edit()
 
     def edit_task(self):
+        task = self._get_selected_task()
+        if not task:
+            messagebox.showinfo(APP_NAME, "Selectionnez une tache a modifier.")
+            return
         if not self._begin_edit():
             return
         try:
-            task = self._get_selected_task()
-            if not task:
-                messagebox.showinfo(APP_NAME, "Selectionnez une tache a modifier.")
-                return
             data = self._show_task_dialog(task)
             if not data:
                 return
@@ -1863,15 +1863,15 @@ class ProjectManagerApp:
             self._end_edit()
 
     def delete_task(self):
+        task = self._get_selected_task()
+        if not task:
+            messagebox.showinfo(APP_NAME, "Selectionnez une tache a supprimer.")
+            return
+        if not messagebox.askyesno(APP_NAME, f"Supprimer la tache '{task.get('title', '')}' ?"):
+            return
         if not self._begin_edit():
             return
         try:
-            task = self._get_selected_task()
-            if not task:
-                messagebox.showinfo(APP_NAME, "Selectionnez une tache a supprimer.")
-                return
-            if not messagebox.askyesno(APP_NAME, f"Supprimer la tache '{task.get('title', '')}' ?"):
-                return
             self.repository.delete_task(task["task_id"], self.config.user_name)
             self.status_message.set("Tache supprimee.")
             self.refresh_all()
@@ -1895,13 +1895,13 @@ class ProjectManagerApp:
             self._end_edit()
 
     def edit_employee(self):
+        employee = self._get_selected_employee()
+        if not employee:
+            messagebox.showinfo(APP_NAME, "Selectionnez un collaborateur a modifier.")
+            return
         if not self._begin_edit():
             return
         try:
-            employee = self._get_selected_employee()
-            if not employee:
-                messagebox.showinfo(APP_NAME, "Selectionnez un collaborateur a modifier.")
-                return
             data = self._show_employee_dialog(employee)
             if not data:
                 return
@@ -1920,15 +1920,15 @@ class ProjectManagerApp:
             self._end_edit()
 
     def delete_employee(self):
+        employee = self._get_selected_employee()
+        if not employee:
+            messagebox.showinfo(APP_NAME, "Selectionnez un collaborateur a supprimer.")
+            return
+        if not messagebox.askyesno(APP_NAME, f"Supprimer '{employee.get('name', '')}' ?"):
+            return
         if not self._begin_edit():
             return
         try:
-            employee = self._get_selected_employee()
-            if not employee:
-                messagebox.showinfo(APP_NAME, "Selectionnez un collaborateur a supprimer.")
-                return
-            if not messagebox.askyesno(APP_NAME, f"Supprimer '{employee.get('name', '')}' ?"):
-                return
             self.repository.delete_employee(employee["employee_id"], self.config.user_name)
             self.status_message.set("Collaborateur supprime.")
             self.refresh_all()
@@ -1982,13 +1982,13 @@ class ProjectManagerApp:
             self._end_edit()
 
     def edit_event(self):
+        event = self._get_selected_event()
+        if not event:
+            messagebox.showinfo(APP_NAME, "Selectionnez un evenement a modifier.")
+            return
         if not self._begin_edit():
             return
         try:
-            event = self._get_selected_event()
-            if not event:
-                messagebox.showinfo(APP_NAME, "Selectionnez un evenement a modifier.")
-                return
             data = self._show_event_dialog(event)
             if not data:
                 return
@@ -2007,15 +2007,15 @@ class ProjectManagerApp:
             self._end_edit()
 
     def delete_event(self):
+        event = self._get_selected_event()
+        if not event:
+            messagebox.showinfo(APP_NAME, "Selectionnez un evenement a supprimer.")
+            return
+        if not messagebox.askyesno(APP_NAME, f"Supprimer l'evenement '{event.get('title', '')}' ?"):
+            return
         if not self._begin_edit():
             return
         try:
-            event = self._get_selected_event()
-            if not event:
-                messagebox.showinfo(APP_NAME, "Selectionnez un evenement a supprimer.")
-                return
-            if not messagebox.askyesno(APP_NAME, f"Supprimer l'evenement '{event.get('title', '')}' ?"):
-                return
             self.repository.delete_event(event["event_id"], self.config.user_name)
             self.status_message.set("Evenement supprime.")
             self.refresh_all()
@@ -3007,12 +3007,7 @@ class ProjectManagerApp:
                     "Un autre poste vient de prendre la main. Reessayez dans quelques instants.",
                 )
         elif state.is_stale():
-            if messagebox.askyesno(
-                APP_NAME,
-                f"Le verrou est detenu par {state.holder_label()} mais inactif depuis "
-                f"{format_datetime_display(state.heartbeat or state.acquired_at)}.\n\n"
-                "Reprendre la main ?",
-            ):
+            if self._offer_stale_takeover(state):
                 if self.edit_lock.acquire("manuel", force=True):
                     self.status_message.set("Vous avez repris la main sur l'edition.")
         else:
@@ -3029,6 +3024,14 @@ class ProjectManagerApp:
             self.edit_lock.request()
             self.status_message.set("Demande de verrou envoyee.")
 
+    def _offer_stale_takeover(self, state) -> bool:
+        return messagebox.askyesno(
+            APP_NAME,
+            f"Le verrou est detenu par {state.holder_label()} mais inactif depuis "
+            f"{format_datetime_display(state.heartbeat or state.acquired_at)}.\n\n"
+            "Reprendre la main ?",
+        )
+
     def _heartbeat_tick(self):
         try:
             if self.edit_lock and self.edit_lock.holds_lock():
@@ -3042,6 +3045,7 @@ class ProjectManagerApp:
         if self.root.grab_current() is not None:
             return
         pending = state.pending_requests(self.edit_lock.user_name, self.edit_lock.host_name)
+        self._notified_requests &= set(pending)
         fresh = [label for label in pending if label not in self._notified_requests]
         if not fresh:
             return
@@ -3077,12 +3081,7 @@ class ProjectManagerApp:
                 self._offer_lock_request(state)
                 self.refresh_lock_banner()
                 return False
-            if not messagebox.askyesno(
-                APP_NAME,
-                f"Le verrou est detenu par {state.holder_label()} mais inactif depuis "
-                f"{format_datetime_display(state.heartbeat or state.acquired_at)}.\n\n"
-                "Reprendre la main ?",
-            ):
+            if not self._offer_stale_takeover(state):
                 return False
             force = True
 

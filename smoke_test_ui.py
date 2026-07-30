@@ -214,8 +214,20 @@ def run() -> None:
         expected_start = format_date_display(existing_task["start_date"])
         assert read_dialog_entry(root, app.edit_task, "Date de debut") == expected_start
 
-        app_module.messagebox.askyesno = lambda *args, **kwargs: False
-        app_module.messagebox.showinfo = lambda *args, **kwargs: None
+        askyesno_calls = []
+        showinfo_calls = []
+
+        def stub_askyesno(*args, **kwargs):
+            message = args[1] if len(args) > 1 else kwargs.get("message", "")
+            askyesno_calls.append(message)
+            return False
+
+        def stub_showinfo(*args, **kwargs):
+            message = args[1] if len(args) > 1 else kwargs.get("message", "")
+            showinfo_calls.append(message)
+
+        app_module.messagebox.askyesno = stub_askyesno
+        app_module.messagebox.showinfo = stub_showinfo
 
         assert app.edit_lock is not None
         app.refresh_lock_banner()
@@ -226,6 +238,37 @@ def run() -> None:
         assert app.edit_lock.holds_lock() is True
         assert app.lock_button.cget("text") == "Liberer la main"
         assert "vous avez la main" in app.lock_status_message.get().lower()
+
+        # Une prise manuelle doit survivre a l'ouverture puis la fermeture d'un
+        # formulaire : _end_edit ne libere que les prises automatiques (Task 5,
+        # regle du _auto_lock_stack).
+        assert app._begin_edit() is True
+        app._end_edit()
+        assert app.edit_lock.holds_lock() is True
+        assert app.edit_lock.mode == "manuel"
+
+        # Finding 1 : une demande refusee ne doit pas etre "grillee" pour le reste
+        # de la session. Marie demande la main : la boite s'affiche et est
+        # refusee. Le titulaire relache puis reprend la main (ce qui efface les
+        # demandes en attente) ; au battement de coeur suivant, la demande
+        # obsolete de Marie doit disparaitre de _notified_requests. Une nouvelle
+        # demande de Marie doit alors de nouveau declencher la boite.
+        requester = EditLock(data_folder, "Marie", host_name="PC-MARIE")
+        requester.request()
+        askyesno_calls.clear()
+        app._notify_pending_requests(app.edit_lock.read_state())
+        assert len(askyesno_calls) == 1
+
+        app.edit_lock.release()
+        assert app.edit_lock.acquire("manuel") is True
+        # Battement de coeur simule pendant que plus personne n'attend : purge de
+        # _notified_requests (la demande de Marie a ete effacee par la reprise).
+        app._notify_pending_requests(app.edit_lock.read_state())
+        assert len(askyesno_calls) == 1
+
+        requester.request()
+        app._notify_pending_requests(app.edit_lock.read_state())
+        assert len(askyesno_calls) == 2
 
         app.toggle_edit_lock()
         assert app.edit_lock.holds_lock() is False
@@ -238,7 +281,23 @@ def run() -> None:
         app.refresh_lock_banner()
         assert app.lock_button.cget("text") == "Demander la main"
         assert "Marie (PC-MARIE)" in app.lock_status_message.get()
+        askyesno_calls.clear()
         assert app._begin_edit() is False
+        assert len(askyesno_calls) == 1  # la demande de main a bien ete proposee
+
+        # Finding 2 : cliquer "Modifier" sans selection ne doit ni prendre la
+        # main, ni proposer de demander la main, ni deranger le poste qui la
+        # detient deja.
+        app.projects_tree.tree.selection_remove(*app.projects_tree.tree.selection())
+        askyesno_calls.clear()
+        showinfo_calls.clear()
+        claim_before = other.read_state().claim_id
+        app.edit_project()
+        assert showinfo_calls == ["Selectionnez un projet a modifier."]
+        assert askyesno_calls == []
+        state_after_edit_project = other.read_state()
+        assert state_after_edit_project.claim_id == claim_before
+        assert state_after_edit_project.requests == []
 
         other.release()
         app.refresh_lock_banner()
