@@ -7,12 +7,45 @@ from datetime import date, timedelta
 import nsoft_project_manager.app as app_module
 from nsoft_project_manager.config import AppConfig
 from nsoft_project_manager.forms import RecordDialog
+from nsoft_project_manager.storage import format_date_display
 
 
 def descendants(widget):
     for child in widget.winfo_children():
         yield child
         yield from descendants(child)
+
+
+def read_dialog_entry(root, opener, label_text):
+    """Ouvre un formulaire, lit la valeur de l'Entry portant ce libelle, puis annule."""
+    captured = {}
+
+    def inspect():
+        dialog_window = next(
+            child for child in root.winfo_children() if isinstance(child, tk.Toplevel)
+        )
+        widgets = list(descendants(dialog_window))
+        label_index = next(
+            index
+            for index, child in enumerate(widgets)
+            if child.winfo_class() == "TLabel" and child.cget("text") == label_text
+        )
+        entry = next(
+            child
+            for child in widgets[label_index:]
+            if child.winfo_class() == "TEntry"
+        )
+        captured["value"] = entry.get()
+        cancel_button = next(
+            child
+            for child in widgets
+            if child.winfo_class() == "TButton" and child.cget("text") == "Annuler"
+        )
+        cancel_button.invoke()
+
+    root.after(50, inspect)
+    opener()
+    return captured.get("value")
 
 
 def run() -> None:
@@ -136,6 +169,17 @@ def run() -> None:
             ],
         )
         assert dependency_dialog.result == {"dependencies": "TSK-1,TSK-2"}
+
+        today_display = date.today().strftime("%d/%m/%Y")
+        assert read_dialog_entry(root, app.add_project, "Date de debut") == today_display
+        assert read_dialog_entry(root, app.add_task, "Date de debut") == today_display
+        assert read_dialog_entry(root, app.add_milestone, "Date de debut") == today_display
+
+        existing_task = next(item for item in app.tasks if item.get("title") == "Preparation 1")
+        app.tasks_tree.tree.selection_set(existing_task["task_id"])
+        expected_start = format_date_display(existing_task["start_date"])
+        assert read_dialog_entry(root, app.edit_task, "Date de debut") == expected_start
+
         root.destroy()
 
 

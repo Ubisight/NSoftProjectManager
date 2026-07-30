@@ -1721,7 +1721,7 @@ class ProjectManagerApp:
     def add_project(self):
         if not self.repository:
             return
-        data = self._show_project_dialog()
+        data = self._show_project_dialog(is_new=True)
         if not data:
             return
         self.repository.upsert_project(data, self.config.user_name)
@@ -1762,7 +1762,7 @@ class ProjectManagerApp:
     def add_task(self):
         if not self.repository:
             return
-        data = self._show_task_dialog()
+        data = self._show_task_dialog(is_new=True)
         if not data:
             return
         self.repository.upsert_task(data, self.config.user_name)
@@ -1772,7 +1772,7 @@ class ProjectManagerApp:
     def add_milestone(self):
         if not self.repository:
             return
-        data = self._show_task_dialog(initial={"task_type": "Jalon"})
+        data = self._show_task_dialog(initial={"task_type": "Jalon"}, is_new=True)
         if not data:
             return
         self.repository.upsert_task(data, self.config.user_name)
@@ -2555,7 +2555,7 @@ class ProjectManagerApp:
 
         return rows
 
-    def _show_project_dialog(self, initial: dict | None = None) -> dict | None:
+    def _show_project_dialog(self, initial: dict | None = None, is_new: bool = False) -> dict | None:
         employee_choices = [("", "Non assigne")] + [
             (item["employee_id"], item["name"]) for item in self.employees if item.get("active", "Oui") == "Oui"
         ]
@@ -2576,6 +2576,7 @@ class ProjectManagerApp:
         initial_values = {
             "status": "A faire",
             "progress": "0",
+            "start_date": date.today().strftime("%Y-%m-%d"),
             **(initial or {}),
         }
         dialog = RecordDialog(
@@ -2583,12 +2584,12 @@ class ProjectManagerApp:
             "Projet",
             field_specs,
             self._prepare_dates_for_dialog(initial_values, ["start_date", "due_date", "commercial_due_date"]),
-            primary_text="Enregistrer les modifications" if initial else "Enregistrer le projet",
+            primary_text="Enregistrer le projet" if is_new else "Enregistrer les modifications",
             hint_text="Validez ce formulaire pour enregistrer clairement les modifications du projet dans le dossier partage. Les dates se saisissent au format JJ/MM/YYYY.",
         )
         return dialog.result
 
-    def _show_task_dialog(self, initial: dict | None = None) -> dict | None:
+    def _show_task_dialog(self, initial: dict | None = None, is_new: bool = False) -> dict | None:
         project_choices = [(item["project_id"], item["name"]) for item in self.projects]
         employee_choices = [("", "Non assigne")] + [
             (item["employee_id"], item["name"]) for item in self.employees if item.get("active", "Oui") == "Oui"
@@ -2653,6 +2654,7 @@ class ProjectManagerApp:
             "status": "A faire",
             "priority": "Normale",
             "progress": "0",
+            "start_date": date.today().strftime("%Y-%m-%d"),
             **(initial or {}),
         }
         dialog = RecordDialog(
@@ -2661,7 +2663,7 @@ class ProjectManagerApp:
             field_specs,
             self._prepare_dates_for_dialog(initial_values, ["start_date", "due_date"]),
             on_validate=self._validate_task_payload,
-            primary_text="Enregistrer les modifications" if initial else "Enregistrer la tache",
+            primary_text="Enregistrer la tache" if is_new else "Enregistrer les modifications",
             hint_text="Dates au format JJ/MM/YYYY. Dans 'Taches precedentes', cliquez sur chaque dependance a ajouter : plusieurs choix sont possibles sans utiliser Ctrl.",
         )
         return dialog.result
