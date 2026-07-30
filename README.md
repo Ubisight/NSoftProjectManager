@@ -52,8 +52,9 @@ le droit de modifier les donnees. Les autres postes restent en lecture seule.
 - L'ouverture d'un formulaire prend le verrou automatiquement et le rend a la fermeture.
 - Le bouton `Prendre la main` de la barre du haut conserve le verrou pour une session
   d'edition plus longue. Il devient `Liberer la main` une fois le verrou detenu.
-- Quand un collegue detient le verrou, le bouton devient `Demander la main`. Le detenteur
-  recoit la demande dans les vingt secondes et peut liberer d'un clic.
+- Quand un collegue detient le verrou, le bouton devient `Demander la main`. La demande
+  parvient au detenteur une fois son formulaire ferme, dans les vingt secondes, et il peut
+  liberer d'un clic.
 - Un verrou dont le poste ne donne plus signe de vie pendant cinq minutes peut etre repris,
   apres confirmation.
 - Le verrou est libere a la fermeture de l'application.
