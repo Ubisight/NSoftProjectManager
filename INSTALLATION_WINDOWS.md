@@ -44,6 +44,20 @@ copie de sauvegarde dans :
 <dossier partage>\sauvegardes_nsoft
 ```
 
+## Mise a jour: tous les postes en meme temps
+
+L'installation se fait poste par poste, mais la version `0.3.0` doit etre deployee sur
+**tous** les PC de l'equipe avant que quiconque l'utilise. Un poste reste sur une version
+plus ancienne provoque deux pertes silencieuses :
+
+- il ignore completement le fichier `edition.lock` et ecrit sans tenir compte du verrou
+  d'edition detenu par un collegue ;
+- il ne connait qu'un seul responsable par projet et un seul assigne par tache : au premier
+  enregistrement d'une fiche, il ramene `EMP-1,EMP-2` a une seule valeur, sans avertissement.
+
+Apres installation, verifiez sur chaque poste la version affichee dans la barre de titre du
+logiciel.
+
 ## Reconstruction de l'executable
 
 Uniquement sur le poste de developpement :

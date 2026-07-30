@@ -69,7 +69,22 @@ Le verrou d'edition est consultatif. `Proton Drive` synchronise un dossier avec 
 et n'offre aucune primitive d'exclusion mutuelle : deux postes peuvent theoriquement prendre
 le verrou dans la meme fenetre de synchronisation. Le logiciel verifie donc aussi, au moment
 d'enregistrer, que la fiche n'a pas ete modifiee entre-temps, et refuse l'ecriture le cas
-echeant. Ces deux mecanismes reduisent fortement le risque, sans le supprimer.
+echeant.
+
+Cette verification a deux limites qu'il faut connaitre :
+
+- elle compare avec la **copie locale** du fichier `CSV`. Si un collegue enregistre a 10h05
+  et que `Proton Drive` n'a pas encore livre le fichier sur votre poste, votre relecture a
+  10h06 voit encore l'ancien horodatage : la verification passe et l'ecriture part quand
+  meme. C'est un detecteur tardif, pas une barriere : il ne se declenche qu'une fois
+  l'ecriture du collegue arrivee sur votre poste ;
+- chaque enregistrement reecrit le fichier `CSV` **en entier**. Deux personnes qui modifient
+  deux projets differents produisent donc deux versions completes divergentes du meme
+  fichier, et c'est `Proton Drive` qui tranche au niveau du fichier. Une verification par
+  fiche ne dit rien des autres lignes ainsi ecrasees.
+
+C'est donc bien le verrou d'edition, respecte par toute l'equipe, qui protege les donnees au
+quotidien. La verification a l'enregistrement n'est qu'un dernier signal d'alerte.
 
 ## Lancement
 

@@ -138,17 +138,35 @@ l'application via `WM_DELETE_WINDOW`.
 Deux postes peuvent prendre le verrou dans la meme fenetre de synchronisation `Proton Drive`.
 Deux verifications supplementaires au moment d'enregistrer :
 
-1. Dans le `on_validate` du `RecordDialog`, qui garde la boite ouverte et la saisie intacte quand une
-   `ValueError` est levee : relecture de `edition.lock` et comparaison de l'`updated_at` de la fiche.
-   - verrou passe a quelqu'un d'autre : refus, saisie conservee ;
+1. Dans le `on_validate` du `RecordDialog`, qui garde la boite ouverte et la saisie affichee quand
+   une `ValueError` est levee : relecture de `edition.lock` et comparaison de l'`updated_at` de la
+   fiche.
+   - verrou passe a quelqu'un d'autre : la reprise de main est proposee **dans le formulaire**
+     (la boite est modale, la barre du haut est inaccessible) ; si elle est refusee ou impossible,
+     refus d'enregistrer, formulaire toujours ouvert ;
    - `updated_at` different de celui charge : `Fiche modifiee par Marie entre-temps, actualisez`.
 2. Dans `CsvRepository`, parametre `expected_updated_at` sur `upsert_project`, `upsert_task`,
-   `upsert_employee` et `upsert_event`. Une `ConflictError` est levee **a l'interieur** du bloc
-   `locked()`, seul endroit ou la comparaison est fiable. `app.py` la rattrape, affiche le message et
-   declenche `refresh_all`.
+   `upsert_employee`, `upsert_event` et sur les quatre `delete_*` (la suppression est l'operation
+   la moins rattrapable, et `delete_project` supprime aussi toutes les taches du projet). Une
+   `ConflictError` est levee **a l'interieur** du bloc `locked()`, seul endroit ou la comparaison
+   est fiable. `app.py` la rattrape, affiche le message et declenche `refresh_all`.
 
-La verification 1 couvre le cas courant en gardant la saisie ; la verification 2 est le filet de
-securite qui garantit qu'aucune ecriture ne part sur une base perimee.
+La verification 1 couvre le cas courant en gardant la saisie ; la verification 2 est un dernier
+filet.
+
+Ce que ce filet ne fait pas, et qu'il faut lire avant de s'y fier :
+
+- il compare avec la **copie locale** du `CSV`. Si A enregistre a 10h05 et que `Proton Drive`
+  n'a pas encore livre le fichier a B, la relecture de B a 10h06 voit encore l'ancien
+  `updated_at` : la comparaison passe et l'ecriture part. C'est un detecteur tardif, qui ne se
+  declenche qu'une fois l'ecriture du pair synchronisee localement, pas une garde ;
+- `_write_csv` reecrit le fichier **entier**. Deux personnes editant deux projets differents
+  produisent deux versions completes divergentes du meme fichier ; la resolution se fait alors
+  au niveau fichier par `Proton Drive`. Une verification par fiche n'a rien a dire des autres
+  lignes ecrasees.
+
+La protection reelle de l'equipe est le verrou d'edition consultatif, respecte par tous les
+postes. Le controle `expected_updated_at` ne fait que signaler les collisions residuelles.
 
 ### Limite assumee
 
