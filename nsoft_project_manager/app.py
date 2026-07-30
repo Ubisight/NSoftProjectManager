@@ -20,6 +20,7 @@ from .storage import (
     format_datetime_display,
     normalize_date_input,
     parse_date,
+    split_ids,
 )
 from . import APP_VERSION
 
@@ -359,7 +360,7 @@ class ProjectManagerApp:
                 ("alert", "Alerte", 100),
                 ("project", "Projet", 160),
                 ("title", "Tache", 230),
-                ("assignee", "Responsable", 130),
+                ("assignee", "Responsables", 170),
                 ("due", "Echeance", 115),
                 ("progress", "Avancement", 90),
             ],
@@ -392,7 +393,7 @@ class ProjectManagerApp:
             portfolio_area,
             columns=[
                 ("project", "Projet", 220),
-                ("owner", "Responsable", 150),
+                ("owner", "Responsables", 190),
                 ("status", "Statut", 110),
                 ("progress", "Avancement", 95),
                 ("open_tasks", "Taches ouvertes", 105),
@@ -425,7 +426,7 @@ class ProjectManagerApp:
             columns=[
                 ("name", "Projet", 220),
                 ("client", "Client", 160),
-                ("owner", "Responsable", 140),
+                ("owner", "Responsables", 180),
                 ("status", "Statut", 110),
                 ("start", "Debut", 115),
                 ("due", "Echeance", 115),
@@ -449,7 +450,7 @@ class ProjectManagerApp:
             width=24,
         )
         self.task_project_combo.pack(side="left", padx=(8, 18))
-        ttk.Label(filters, text="Assigne").pack(side="left")
+        ttk.Label(filters, text="Collaborateur").pack(side="left")
         self.task_assignee_combo = ttk.Combobox(
             filters,
             textvariable=self.task_filter_assignee,
@@ -481,7 +482,7 @@ class ProjectManagerApp:
                 ("project", "Projet", 180),
                 ("task_type", "Type", 90),
                 ("title", "Tache", 260),
-                ("assignee", "Assigne", 130),
+                ("assignee", "Assignes", 170),
                 ("status", "Statut", 100),
                 ("priority", "Priorite", 90),
                 ("start", "Debut", 115),
@@ -925,7 +926,6 @@ class ProjectManagerApp:
 
         for task in urgent_rows[:25]:
             project = self.project_lookup.get(task.get("project_id", ""), {})
-            assignee = self.employee_lookup.get(task.get("assignee_id", ""), {})
             due_date = parse_date(task.get("due_date", ""))
             if self._task_is_blocked(task):
                 alert = "BLOQUEE"
@@ -941,7 +941,7 @@ class ProjectManagerApp:
                     alert,
                     project.get("name", ""),
                     task.get("title", ""),
-                    assignee.get("name", ""),
+                    self._people_names(task.get("assignee_id", ""), limit=2),
                     format_date_display(task.get("due_date", "")),
                     f"{task.get('progress', '0')}%",
                 ),
@@ -1032,14 +1032,13 @@ class ProjectManagerApp:
                     f"{next_milestone.get('title', '')} - "
                     f"{format_date_display(next_milestone.get('due_date', ''))}"
                 )
-            owner = self.employee_lookup.get(project.get("owner_id", ""), {})
             portfolio_tree.insert(
                 "",
                 "end",
                 iid=project["project_id"],
                 values=(
                     project.get("name", ""),
-                    owner.get("name", ""),
+                    self._people_names(project.get("owner_id", ""), limit=2),
                     project.get("status", ""),
                     f"{project.get('progress', '0')}%",
                     len(open_tasks),
@@ -1055,7 +1054,6 @@ class ProjectManagerApp:
         tree = self.projects_tree.tree
         self._clear_tree(tree)
         for project in sorted(self.projects, key=lambda item: item.get("name", "").lower()):
-            owner = self.employee_lookup.get(project.get("owner_id", ""), {})
             tree.insert(
                 "",
                 "end",
@@ -1063,7 +1061,7 @@ class ProjectManagerApp:
                 values=(
                     project.get("name", ""),
                     project.get("client", ""),
-                    owner.get("name", ""),
+                    self._people_names(project.get("owner_id", "")),
                     project.get("status", ""),
                     format_date_display(project.get("start_date", "")),
                     format_date_display(project.get("due_date", "")),
@@ -1113,8 +1111,7 @@ class ProjectManagerApp:
             filtered = [
                 item
                 for item in filtered
-                if self.employee_lookup.get(item.get("assignee_id", ""), {}).get("name", "")
-                == target_assignee
+                if self._person_matches(item.get("assignee_id", ""), target_assignee)
             ]
         if self.task_filter_status.get() != "Tous les statuts":
             filtered = [
@@ -1132,7 +1129,6 @@ class ProjectManagerApp:
 
         for task in filtered:
             project = self.project_lookup.get(task.get("project_id", ""), {})
-            assignee = self.employee_lookup.get(task.get("assignee_id", ""), {})
             tree.insert(
                 "",
                 "end",
@@ -1141,7 +1137,7 @@ class ProjectManagerApp:
                     project.get("name", ""),
                     task.get("task_type", "Tache"),
                     task.get("title", ""),
-                    assignee.get("name", ""),
+                    self._people_names(task.get("assignee_id", "")),
                     task.get("status", ""),
                     task.get("priority", ""),
                     format_date_display(task.get("start_date", "")),
@@ -1249,7 +1245,7 @@ class ProjectManagerApp:
                     "end_date": end_date,
                     "task_count": len(open_tasks),
                     "blocked_count": blocked_count,
-                    "owner_name": self.employee_lookup.get(project.get("owner_id", ""), {}).get("name", ""),
+                    "owner_name": self._people_names(project.get("owner_id", ""), limit=2),
                     "commercial_due": parse_date(project.get("commercial_due_date", "")),
                     "progress": self._safe_int(project.get("progress", "0")),
                 }
@@ -1531,7 +1527,7 @@ class ProjectManagerApp:
                     font=("Segoe UI Semibold", 11),
                 )
                 secondary = (
-                    f"{self.employee_lookup.get(project.get('owner_id', ''), {}).get('name', 'Sans responsable')}  |  "
+                    f"{self._people_names(project.get('owner_id', ''), limit=2) or 'Sans responsable'}  |  "
                     f"{project.get('status', '')}  |  {row['task_count']} taches  |  "
                     f"{format_date_display(project.get('start_date', ''))} -> {format_date_display(project.get('due_date', ''))}"
                 )
@@ -1609,7 +1605,7 @@ class ProjectManagerApp:
                 task = row["task"]
                 fill = STATUS_COLORS.get(task.get("status", ""), "#64748B")
                 project = row["project"]
-                assignee = self.employee_lookup.get(task.get("assignee_id", ""), {}).get("name", "")
+                assignee = self._people_names(task.get("assignee_id", ""), limit=2)
                 row_fill = TIMELINE_ALT if index % 2 == 0 else TIMELINE_BG
                 canvas.create_rectangle(0, y, width, y + row_height, fill=row_fill, outline="")
                 labels_canvas.create_rectangle(
@@ -2233,6 +2229,41 @@ class ProjectManagerApp:
         raw = task.get("dependency_task_ids", "") or ""
         return [item.strip() for item in raw.split(",") if item.strip()]
 
+    def _employee_choices(self, selected_raw: str = "") -> list[tuple[str, str]]:
+        """Collaborateurs actifs, plus ceux deja selectionnes meme s'ils sont inactifs.
+
+        Sans cela, enregistrer une fiche retirerait silencieusement un collaborateur
+        desactive apres coup.
+        """
+        selected = set(split_ids(selected_raw))
+        choices = []
+        for employee in sorted(self.employees, key=lambda item: item.get("name", "").lower()):
+            employee_id = employee.get("employee_id", "")
+            is_active = employee.get("active", "Oui") == "Oui"
+            if not is_active and employee_id not in selected:
+                continue
+            label = employee.get("name", "")
+            if not is_active:
+                label += " (inactif)"
+            choices.append((employee_id, label))
+        return choices
+
+    def _people_names(self, raw: str, limit: int | None = None) -> str:
+        names = [
+            self.employee_lookup.get(employee_id, {}).get("name", "")
+            for employee_id in split_ids(raw)
+        ]
+        names = [name for name in names if name]
+        if limit is not None and len(names) > limit:
+            return f"{', '.join(names[:limit])} +{len(names) - limit}"
+        return ", ".join(names)
+
+    def _person_matches(self, raw: str, target_name: str) -> bool:
+        return any(
+            self.employee_lookup.get(employee_id, {}).get("name", "") == target_name
+            for employee_id in split_ids(raw)
+        )
+
     def _dependency_summary(self, task: dict) -> str:
         labels = []
         for dependency_id in self._task_dependency_ids(task):
@@ -2446,8 +2477,9 @@ class ProjectManagerApp:
                 return False
 
         if self.timeline_assignee_filter.get() != "Tous les collaborateurs":
-            assignee_name = self.employee_lookup.get(task.get("assignee_id", ""), {}).get("name", "")
-            if assignee_name != self.timeline_assignee_filter.get():
+            if not self._person_matches(
+                task.get("assignee_id", ""), self.timeline_assignee_filter.get()
+            ):
                 return False
 
         return True
@@ -2556,13 +2588,18 @@ class ProjectManagerApp:
         return rows
 
     def _show_project_dialog(self, initial: dict | None = None, is_new: bool = False) -> dict | None:
-        employee_choices = [("", "Non assigne")] + [
-            (item["employee_id"], item["name"]) for item in self.employees if item.get("active", "Oui") == "Oui"
-        ]
+        employee_choices = self._employee_choices((initial or {}).get("owner_id", ""))
         field_specs = [
             {"name": "name", "label": "Nom du projet", "type": "entry", "required": True},
             {"name": "client", "label": "Client", "type": "entry"},
-            {"name": "owner_id", "label": "Responsable", "type": "combo", "choices": employee_choices},
+            {
+                "name": "owner_id",
+                "label": "Responsables",
+                "type": "multiselect",
+                "choices": employee_choices,
+                "height": 5,
+                "help": "Cliquez sur chaque responsable du projet. Plusieurs choix sont possibles sans utiliser Ctrl.",
+            },
             {"name": "status", "label": "Statut", "type": "combo", "choices": [(item, item) for item in PROJECT_STATUSES]},
             {"name": "start_date", "label": "Date de debut", "type": "entry", "date": True},
             {"name": "due_date", "label": "Date d'echeance", "type": "entry", "date": True},
@@ -2591,9 +2628,7 @@ class ProjectManagerApp:
 
     def _show_task_dialog(self, initial: dict | None = None, is_new: bool = False) -> dict | None:
         project_choices = [(item["project_id"], item["name"]) for item in self.projects]
-        employee_choices = [("", "Non assigne")] + [
-            (item["employee_id"], item["name"]) for item in self.employees if item.get("active", "Oui") == "Oui"
-        ]
+        employee_choices = self._employee_choices((initial or {}).get("assignee_id", ""))
         if not project_choices:
             messagebox.showinfo(APP_NAME, "Creez d'abord un projet avant d'ajouter une tache.")
             return None
@@ -2622,7 +2657,14 @@ class ProjectManagerApp:
             {"name": "project_id", "label": "Projet", "type": "combo", "choices": project_choices},
             {"name": "task_type", "label": "Type", "type": "combo", "choices": [(item, item) for item in TASK_TYPES]},
             {"name": "title", "label": "Titre de la tache", "type": "entry", "required": True},
-            {"name": "assignee_id", "label": "Assigne", "type": "combo", "choices": employee_choices},
+            {
+                "name": "assignee_id",
+                "label": "Assignes",
+                "type": "multiselect",
+                "choices": employee_choices,
+                "height": 5,
+                "help": "Cliquez sur chaque collaborateur affecte. Plusieurs choix sont possibles sans utiliser Ctrl.",
+            },
             {"name": "status", "label": "Statut", "type": "combo", "choices": [(item, item) for item in TASK_STATUSES]},
             {"name": "priority", "label": "Priorite", "type": "combo", "choices": [(item, item) for item in TASK_PRIORITIES]},
             {"name": "start_date", "label": "Date de debut", "type": "entry", "date": True},

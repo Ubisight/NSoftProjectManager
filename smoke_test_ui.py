@@ -65,13 +65,21 @@ def run() -> None:
             {"name": "Camille", "role": "Cheffe de projet", "active": "Oui"},
             "Test",
         )
+        second_employee = repository.upsert_employee(
+            {"name": "Leo", "role": "Developpeur", "active": "Oui"},
+            "Test",
+        )
+        retired_employee = repository.upsert_employee(
+            {"name": "Zoe", "role": "Stagiaire", "active": "Non"},
+            "Test",
+        )
         previous_task_id = ""
         for index in range(16):
             start = date.today() + timedelta(days=index * 5)
             project = repository.upsert_project(
                 {
                     "name": f"Projet {index + 1:02d}",
-                    "owner_id": employee["employee_id"],
+                    "owner_id": f"{employee['employee_id']},{second_employee['employee_id']}",
                     "status": "En cours",
                     "start_date": start.strftime("%Y-%m-%d"),
                     "due_date": (start + timedelta(days=30)).strftime("%Y-%m-%d"),
@@ -84,7 +92,7 @@ def run() -> None:
                     "project_id": project["project_id"],
                     "task_type": "Tache",
                     "title": f"Preparation {index + 1}",
-                    "assignee_id": employee["employee_id"],
+                    "assignee_id": f"{employee['employee_id']},{second_employee['employee_id']}",
                     "status": "En cours",
                     "priority": "Normale",
                     "start_date": start.strftime("%Y-%m-%d"),
@@ -123,6 +131,31 @@ def run() -> None:
         )
         app.refresh_all()
         root.update_idletasks()
+
+        first_task_row = next(item for item in app.tasks if item.get("title") == "Preparation 1")
+        assert app._people_names(first_task_row["assignee_id"]) == "Camille, Leo"
+        assert app._people_names(first_task_row["assignee_id"], limit=1) == "Camille +1"
+        assert app._person_matches(first_task_row["assignee_id"], "Leo") is True
+        assert app._person_matches(first_task_row["assignee_id"], "Zoe") is False
+
+        assignee_column = app.tasks_tree.tree.set(first_task_row["task_id"], "assignee")
+        assert assignee_column == "Camille, Leo"
+
+        first_project_row = next(item for item in app.projects if item.get("name") == "Projet 01")
+        owner_column = app.projects_tree.tree.set(first_project_row["project_id"], "owner")
+        assert owner_column == "Camille, Leo"
+
+        app.task_filter_assignee.set("Leo")
+        app.refresh_tasks_tree()
+        assert first_task_row["task_id"] in app.tasks_tree.tree.get_children()
+        app.task_filter_assignee.set("Tous les collaborateurs")
+        app.refresh_tasks_tree()
+
+        choices = app._employee_choices(retired_employee["employee_id"])
+        labels = [label for _, label in choices]
+        assert "Zoe (inactif)" in labels
+        assert "Zoe" not in labels
+        assert [label for _, label in app._employee_choices()] == ["Camille", "Leo"]
 
         assert len(app.timeline_canvas.find_all()) > 50
         assert len(app.timeline_labels_canvas.find_all()) > 50
