@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from nsoft_project_manager.editlock import EditLock, LockState
+from nsoft_project_manager.freshness import FreshnessState, evaluate_freshness
 from nsoft_project_manager.protoncli import CliOutcome, ProtonCli, node_name
 from nsoft_project_manager.protonlock import (
     LockResult,
@@ -248,6 +249,74 @@ def test_publish_generation_from_nothing_starts_at_one() -> None:
 def test_publish_generation_returns_none_on_failure() -> None:
     manager, _ = _lock_manager([(1, "", "echec")])
     assert manager.publish_generation(None) is None
+
+
+def test_freshness_bootstrap_without_remote_stamp_is_fresh() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        # Dossier partage jamais ecrit par une version a jour : migration.
+        assert evaluate_freshness(repository, None) is FreshnessState.FRESH
+
+
+def test_freshness_matching_generation_and_hashes_is_fresh() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh2_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        stamp = Stamp(3, "aaa", "stamp-000003-aaa")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.FRESH
+
+
+def test_freshness_behind_remote_generation_is_stale() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh3_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        # Un autre poste a publie la generation 4 : la notre est en retard.
+        stamp = Stamp(4, "bbb", "stamp-000004-bbb")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.STALE
+
+
+def test_freshness_stale_when_csv_not_yet_delivered() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh4_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        # meta.json est arrive, tasks.csv pas encore : le compteur concorde
+        # mais les empreintes non.
+        (Path(folder) / "tasks.csv").write_text("", encoding="utf-8")
+        stamp = Stamp(3, "aaa", "stamp-000003-aaa")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.STALE
+
+
+def test_freshness_unknown_when_local_ahead_of_remote() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh5_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        # Un poste en avance sur le serveur ne doit jamais etre declare frais.
+        stamp = Stamp(2, "old", "stamp-000002-old")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.UNKNOWN
+
+
+def test_freshness_unknown_when_meta_is_corrupt() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh6_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        (Path(folder) / "meta.json").write_text("{tronque", encoding="utf-8")
+        # meta.json illisible ne doit jamais passer pour une installation neuve.
+        assert evaluate_freshness(repository, None) is FreshnessState.UNKNOWN
+
+
+def test_freshness_unknown_when_same_counter_different_write() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh7_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        # Deux postes ont publie la meme generation : etat inexplicable.
+        stamp = Stamp(3, "bbb", "stamp-000003-bbb")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.UNKNOWN
 
 
 def test_split_and_join_ids() -> None:
@@ -590,6 +659,13 @@ def run() -> None:
     test_hashes_cover_every_data_file()
     test_file_sha256_missing_file_is_empty()
     test_stamp_write_preserves_min_app_version()
+    test_freshness_bootstrap_without_remote_stamp_is_fresh()
+    test_freshness_matching_generation_and_hashes_is_fresh()
+    test_freshness_behind_remote_generation_is_stale()
+    test_freshness_stale_when_csv_not_yet_delivered()
+    test_freshness_unknown_when_local_ahead_of_remote()
+    test_freshness_unknown_when_meta_is_corrupt()
+    test_freshness_unknown_when_same_counter_different_write()
     test_split_and_join_ids()
     test_parse_timestamp()
     test_conflict_detection()
