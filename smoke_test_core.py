@@ -17,6 +17,7 @@ from nsoft_project_manager.storage import (
     ConflictError,
     CsvRepository,
     MetaUnavailableError,
+    file_sha256,
     join_ids,
     parse_app_version,
     parse_timestamp,
@@ -86,6 +87,54 @@ def test_cli_empty_listing_is_ok() -> None:
     result = cli.list_nodes("/my-files/.nsoft-locks")
     assert result.ok is True
     assert result.nodes() == []
+
+
+def test_stamp_write_records_generation_and_hashes() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_stamp_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        assert repository.local_generation() == (0, "")
+
+        repository.stamp_write("abc123", 4)
+        assert repository.local_generation() == (4, "abc123")
+        assert repository.hashes_match() is True
+
+        # Une modification d'un CSV apres le jalon rend l'empreinte fausse :
+        # c'est le cas d'un fichier encore en cours de livraison par Proton.
+        tasks = Path(folder) / "tasks.csv"
+        tasks.write_text(tasks.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        assert repository.hashes_match() is False
+
+
+def test_hashes_cover_every_data_file() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_hash_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        hashes = repository.compute_file_hashes()
+        assert set(hashes) == {
+            "projects.csv",
+            "tasks.csv",
+            "employees.csv",
+            "company_events.csv",
+            "activity_log.csv",
+        }
+        assert all(value for value in hashes.values())
+
+
+def test_file_sha256_missing_file_is_empty() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_sha_") as folder:
+        assert file_sha256(Path(folder) / "absent.csv") == ""
+
+
+def test_stamp_write_preserves_min_app_version() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_keep_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.sync_min_app_version("0.4.0")
+        repository.stamp_write("zzz", 1)
+        payload = json.loads((Path(folder) / "meta.json").read_text(encoding="utf-8"))
+        assert payload["min_app_version"] == "0.4.0"
+        assert payload["write_id"] == "zzz"
 
 
 LOCK_DIR = "/my-files/Projets/.nsoft-locks"
@@ -537,6 +586,10 @@ def run() -> None:
     test_publish_generation_creates_next_counter()
     test_publish_generation_from_nothing_starts_at_one()
     test_publish_generation_returns_none_on_failure()
+    test_stamp_write_records_generation_and_hashes()
+    test_hashes_cover_every_data_file()
+    test_file_sha256_missing_file_is_empty()
+    test_stamp_write_preserves_min_app_version()
     test_split_and_join_ids()
     test_parse_timestamp()
     test_conflict_detection()

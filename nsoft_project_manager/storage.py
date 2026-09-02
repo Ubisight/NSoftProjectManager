@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -91,6 +92,9 @@ EVENTS_FILE = "company_events.csv"
 ACTIVITY_FILE = "activity_log.csv"
 LOCK_FILE = ".nsoft.lock"
 MIN_APP_VERSION_KEY = "min_app_version"
+WRITE_ID_KEY = "write_id"
+FILE_HASHES_KEY = "file_hashes"
+GENERATION_KEY = "generation"
 
 PROJECT_STATUSES = ["A faire", "En cours", "Bloque", "En validation", "Termine"]
 TASK_STATUSES = ["A faire", "En cours", "Bloque", "En validation", "Termine"]
@@ -101,6 +105,18 @@ EVENT_TYPES = ["Indisponibilite", "Rendez-vous entreprise"]
 
 def now_iso() -> str:
     return datetime.now().replace(microsecond=0).isoformat(sep=" ")
+
+
+def file_sha256(path: Path) -> str:
+    """Empreinte d'un fichier de donnees. Chaine vide si le fichier manque."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
 
 
 def parse_date(raw: str) -> date | None:
@@ -713,6 +729,63 @@ class CsvRepository:
             if row.get(id_field) == entity_id:
                 return (row.get("updated_at") or "").strip()
         return None
+
+    def data_file_paths(self) -> dict[str, Path]:
+        """Les fichiers dont la coherence mutuelle doit etre prouvee."""
+        return {
+            PROJECTS_FILE: self.projects_path,
+            TASKS_FILE: self.tasks_path,
+            EMPLOYEES_FILE: self.employees_path,
+            EVENTS_FILE: self.events_path,
+            ACTIVITY_FILE: self.activity_path,
+        }
+
+    def compute_file_hashes(self) -> dict[str, str]:
+        return {name: file_sha256(path) for name, path in self.data_file_paths().items()}
+
+    def stamp_write(self, write_id: str, generation: int) -> None:
+        """Inscrit la generation et les empreintes, APRES l'ecriture des CSV.
+
+        Les empreintes doivent refleter les fichiers tels qu'ils viennent
+        d'etre ecrits : c'est ce qui permettra a un autre poste de prouver que
+        sa copie locale est complete, et pas seulement que meta.json est
+        arrive avant les CSV.
+        """
+        with self.locked():
+            payload = self._read_meta()
+            payload[WRITE_ID_KEY] = write_id
+            payload[GENERATION_KEY] = int(generation)
+            payload[FILE_HASHES_KEY] = self.compute_file_hashes()
+            self._write_meta(payload)
+
+    def local_generation(self) -> tuple[int, str]:
+        """Generation locale et write_id. (0, "") quand rien n'a ete jalonne.
+
+        Leve MetaUnavailableError si meta.json existe mais est illisible :
+        confondre ce cas avec l'absence ferait passer une copie inconnue pour
+        une installation neuve, donc pour une copie fraiche.
+        """
+        payload = self._read_meta()
+        try:
+            generation = int(payload.get(GENERATION_KEY, 0) or 0)
+        except (TypeError, ValueError):
+            generation = 0
+        return generation, str(payload.get(WRITE_ID_KEY, "") or "")
+
+    def hashes_match(self) -> bool:
+        """Vrai si chaque CSV correspond a l'empreinte enregistree.
+
+        Proton Drive synchronise les fichiers independamment : meta.json peut
+        arriver avant tasks.csv. Comparer le seul compteur autoriserait une
+        ecriture sur un jeu de donnees a moitie arrive.
+        """
+        recorded = self._read_meta().get(FILE_HASHES_KEY)
+        if not isinstance(recorded, dict) or not recorded:
+            return False
+        return all(
+            file_sha256(path) == str(recorded.get(name, ""))
+            for name, path in self.data_file_paths().items()
+        )
 
     def _log_activity_locked(
         self,
