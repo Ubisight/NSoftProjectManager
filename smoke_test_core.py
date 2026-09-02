@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from nsoft_project_manager.editlock import EditLock, LockState
+from nsoft_project_manager.protoncli import CliOutcome, ProtonCli, node_name
 from nsoft_project_manager.storage import (
     ConflictError,
     CsvRepository,
@@ -15,6 +16,70 @@ from nsoft_project_manager.storage import (
     parse_timestamp,
     split_ids,
 )
+
+
+def _fake_runner(responses: list[tuple[int, str, str]]):
+    """Lanceur injectable : rend les reponses dans l'ordre, et note les appels."""
+    calls: list[list[str]] = []
+
+    def runner(args: list[str], timeout_seconds: float) -> tuple[int, str, str]:
+        calls.append(list(args))
+        if not responses:
+            raise AssertionError("appel CLI inattendu")
+        return responses.pop(0)
+
+    runner.calls = calls  # type: ignore[attr-defined]
+    return runner
+
+
+def test_cli_success_parses_nodes() -> None:
+    payload = '[{"name":{"ok":true,"value":"edition"},"type":"folder",'
+    payload += '"nameAuthor":{"ok":true,"value":"a@b.c"},'
+    payload += '"creationTime":"2026-09-02T15:59:04.000Z"}]'
+    runner = _fake_runner([(0, payload, "")])
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    result = cli.list_nodes("/my-files/.nsoft-locks")
+    assert result.outcome is CliOutcome.OK
+    assert result.ok is True
+    nodes = result.nodes()
+    assert len(nodes) == 1
+    assert node_name(nodes[0]) == "edition"
+    # Les arguments partent en liste, jamais via un shell, et --json est ajoute.
+    assert runner.calls[0][1:] == [
+        "filesystem",
+        "list",
+        "/my-files/.nsoft-locks",
+        "--json",
+    ]
+
+
+def test_cli_failure_is_not_parsed_as_text() -> None:
+    runner = _fake_runner([(1, "", "A file or folder with that name already exists")])
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    result = cli.create_folder("/my-files/.nsoft-locks", "edition")
+    assert result.outcome is CliOutcome.FAILED
+    assert result.ok is False
+    assert result.exit_code == 1
+    # Le texte est conserve pour le journal, mais aucune decision ne s'y appuie.
+    assert result.nodes() == []
+
+
+def test_cli_unavailable_when_runner_raises() -> None:
+    def runner(args: list[str], timeout_seconds: float):
+        raise OSError("introuvable")
+
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    result = cli.list_nodes("/my-files")
+    assert result.outcome is CliOutcome.UNAVAILABLE
+    assert result.ok is False
+
+
+def test_cli_empty_listing_is_ok() -> None:
+    runner = _fake_runner([(0, "", "")])
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    result = cli.list_nodes("/my-files/.nsoft-locks")
+    assert result.ok is True
+    assert result.nodes() == []
 
 
 def test_split_and_join_ids() -> None:
@@ -339,6 +404,10 @@ def test_min_app_version_unreadable_meta() -> None:
 
 
 def run() -> None:
+    test_cli_success_parses_nodes()
+    test_cli_failure_is_not_parsed_as_text()
+    test_cli_unavailable_when_runner_raises()
+    test_cli_empty_listing_is_ok()
     test_split_and_join_ids()
     test_parse_timestamp()
     test_conflict_detection()
