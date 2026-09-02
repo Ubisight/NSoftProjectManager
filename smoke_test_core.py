@@ -451,44 +451,22 @@ def test_lock_acquire_and_release() -> None:
         assert state.holder_user == "Marie"
         assert state.holder_host == "PC-MARIE"
         assert state.holder_label() == "Marie (PC-MARIE)"
-        assert luc.acquire("auto") is False
-        assert luc.holds_lock() is False
+        # edition.lock n'arbitre plus rien : il enregistre qui a la main pour
+        # l'affichage. Refuser ici laisserait un bandeau faux pour toujours si
+        # le poste de Marie disparaissait, puisque la reprise sur verrou perime
+        # a ete retiree. L'exclusion vient du mutex distant Proton, sans lequel
+        # Luc n'atteindrait jamais cet appel.
+        assert luc.acquire("auto") is True
+        assert luc.holds_lock() is True
+        assert marie.holds_lock() is False
 
+        luc.release()
+        marie.acquire("auto")
         marie.release()
         assert marie.holds_lock() is False
         assert luc.read_state().is_free is True
         assert luc.acquire("manuel") is True
         assert luc.read_state().mode == "manuel"
-
-
-def test_lock_takeover_when_stale() -> None:
-    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
-        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
-        luc = EditLock(folder, "Luc", host_name="PC-LUC")
-
-        marie.acquire("manuel")
-        state = luc.read_state()
-        assert state.is_stale() is False
-        assert state.is_stale(datetime.now() + timedelta(seconds=400)) is True
-
-        assert luc.acquire("auto") is False
-        assert luc.acquire("auto", force=True) is True
-        assert luc.holds_lock() is True
-        # Marie a perdu la main sans le savoir : son claim_id ne correspond plus.
-        assert marie.holds_lock() is False
-
-        # Verrou reellement perime sur le disque : la reprise reste une reprise, elle
-        # exige force=True pour que la confirmation reste a la charge de l'appelant.
-        lock_path = Path(folder, "edition.lock")
-        payload = json.loads(lock_path.read_text(encoding="utf-8"))
-        old = (datetime.now() - timedelta(seconds=4000)).strftime("%Y-%m-%d %H:%M:%S")
-        payload["heartbeat"] = old
-        payload["acquired_at"] = old
-        lock_path.write_text(json.dumps(payload), encoding="utf-8")
-
-        assert marie.read_state().is_stale() is True
-        assert marie.acquire("auto") is False
-        assert marie.acquire("auto", force=True) is True
 
 
 def test_lock_requests() -> None:
@@ -536,46 +514,6 @@ def test_lock_heartbeat_refreshes() -> None:
         assert first
         state = marie.beat()
         assert state.heartbeat >= first
-
-
-def test_lock_read_state_fails_closed() -> None:
-    """Un edition.lock illisible ne doit jamais passer pour un verrou libre."""
-    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
-        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
-        luc = EditLock(folder, "Luc", host_name="PC-LUC")
-
-        assert marie.acquire("manuel") is True
-
-        # JSON tronque, comme un fichier a moitie livre par Proton Drive.
-        Path(folder, "edition.lock").write_text(
-            '{"holder_user": "Marie", "claim_id": "abc', encoding="utf-8"
-        )
-
-        state = luc.read_state()
-        assert state.is_unknown is True
-        assert state.is_free is False
-        assert state.is_stale() is False
-        assert state.is_stale(datetime.now() + timedelta(seconds=4000)) is False
-
-        # Ni prise normale, ni prise forcee : on ne vole pas un verrou qu'on ne sait
-        # pas lire.
-        assert luc.acquire("auto") is False
-        assert luc.acquire("auto", force=True) is False
-        assert luc.holds_lock() is False
-
-        # Le detenteur lui-meme ne se croit plus detenteur, et son battement de
-        # coeur n'ecrase pas le fichier.
-        assert marie.holds_lock() is False
-        assert marie.beat().is_unknown is True
-
-        # Une demande de main n'ecrit pas non plus par-dessus l'etat inconnu.
-        luc.request()
-        assert luc.read_state().is_unknown is True
-
-        # Fichier absent = reellement libre, comportement inchange.
-        Path(folder, "edition.lock").unlink()
-        assert luc.read_state().is_free is True
-        assert luc.acquire("auto") is True
 
 
 def test_delete_conflict() -> None:
@@ -627,8 +565,20 @@ def test_delete_conflict() -> None:
 def test_lock_state_defaults() -> None:
     empty = LockState()
     assert empty.is_free is True
-    assert empty.is_stale() is False
     assert empty.holder_label() == ""
+
+
+def test_edit_lock_is_display_metadata_only() -> None:
+    """edition.lock ne porte plus aucune garantie d'exclusion."""
+    with tempfile.TemporaryDirectory(prefix="nsoft_edit_") as folder:
+        lock = EditLock(folder, "Marie", "POSTE-3")
+        assert lock.acquire("manuel") is True
+        state = lock.read_state()
+        assert state.holder_label() == "Marie (POSTE-3)"
+        assert not hasattr(state, "is_unknown")
+        assert not hasattr(state, "is_stale")
+        lock.release()
+        assert lock.read_state().is_free is True
 
 
 def test_parse_app_version() -> None:
@@ -724,16 +674,15 @@ def run() -> None:
     test_conflict_detection()
     test_creation_ignores_expected_updated_at()
     test_lock_acquire_and_release()
-    test_lock_takeover_when_stale()
     test_lock_requests()
     test_lock_reacquire_preserves_requests()
     test_lock_heartbeat_refreshes()
-    test_lock_read_state_fails_closed()
     test_delete_conflict()
     test_parse_app_version()
     test_min_app_version_seeds_and_raises()
     test_min_app_version_unreadable_meta()
     test_lock_state_defaults()
+    test_edit_lock_is_display_metadata_only()
 
 
 if __name__ == "__main__":

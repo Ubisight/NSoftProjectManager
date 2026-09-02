@@ -2,14 +2,25 @@ from __future__ import annotations
 
 import calendar
 import os
+import threading
+import time
 import tkinter as tk
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .config import APP_NAME, AppConfig, load_config, save_config
 from .editlock import HEARTBEAT_LOCK_TIMEOUT_SECONDS, HEARTBEAT_SECONDS, EditLock
 from .forms import RecordDialog
+from .freshness import (
+    FRESHNESS_POLL_SECONDS,
+    FRESHNESS_TIMEOUT_SECONDS,
+    FreshnessState,
+)
+from .protoncli import ProtonCli, locate_cli
+from .protonlock import LOCK_DIR_NAME, LockResult, ProtonLockManager
+from .protonsetup import discover_lock_dir
+from .writeguard import WriteGuard
 from .storage import (
     ConflictError,
     CsvRepository,
@@ -154,6 +165,17 @@ class ProjectManagerApp:
         self._notified_requests = set()
         self.version_blocked = False
         self.required_app_version = APP_VERSION
+
+        # Verrou distant Proton : sans lui, aucune ecriture n'est permise.
+        self.proton_cli = None
+        self.lock_manager = None
+        self.write_guard = None
+        self.collaboration_ready = False
+        self.collaboration_message = "Verification de Proton Drive en cours..."
+        # _run_with_progress fait tourner une boucle d'evenements imbriquee :
+        # sans ce drapeau, le rafraichissement periodique et le battement de
+        # coeur se declencheraient au milieu d'une prise de verrou.
+        self._cli_busy = False
 
         self._apply_style()
         self._build_shell()
@@ -875,6 +897,13 @@ class ProjectManagerApp:
             )
         )
         self._check_app_version()
+
+        # Le verrou distant depend du depot : il se reconstruit avec lui. La
+        # verification part en arriere-plan pour que la fenetre s'affiche tout
+        # de suite ; l'assistant de configuration ne s'ouvre jamais tout seul.
+        self._build_proton()
+        self.root.after(200, self._check_collaboration_async)
+
         self.status_message.set("Configuration chargee.")
         self.refresh_all()
 
@@ -1762,7 +1791,7 @@ class ProjectManagerApp:
             data = self._show_project_dialog(is_new=True)
             if not data:
                 return
-            self.repository.upsert_project(data, self.config.user_name)
+            self._guarded_write("upsert_project", data, self.config.user_name)
             self.status_message.set("Projet enregistre.")
             self.refresh_all()
         except ConflictError as exc:
@@ -1783,7 +1812,7 @@ class ProjectManagerApp:
             if not data:
                 return
             data["project_id"] = project["project_id"]
-            self.repository.upsert_project(
+            self._guarded_write("upsert_project",
                 data,
                 self.config.user_name,
                 expected_updated_at=project.get("updated_at", ""),
@@ -1809,7 +1838,7 @@ class ProjectManagerApp:
         if not self._begin_edit():
             return
         try:
-            self.repository.delete_project(
+            self._guarded_write("delete_project",
                 project["project_id"],
                 self.config.user_name,
                 expected_updated_at=project.get("updated_at", ""),
@@ -1829,7 +1858,7 @@ class ProjectManagerApp:
             data = self._show_task_dialog(is_new=True)
             if not data:
                 return
-            self.repository.upsert_task(data, self.config.user_name)
+            self._guarded_write("upsert_task", data, self.config.user_name)
             self.status_message.set("Tache enregistree.")
             self.refresh_all()
         except ConflictError as exc:
@@ -1845,7 +1874,7 @@ class ProjectManagerApp:
             data = self._show_task_dialog(initial={"task_type": "Jalon"}, is_new=True)
             if not data:
                 return
-            self.repository.upsert_task(data, self.config.user_name)
+            self._guarded_write("upsert_task", data, self.config.user_name)
             self.status_message.set("Jalon enregistre.")
             self.refresh_all()
         except ConflictError as exc:
@@ -1866,7 +1895,7 @@ class ProjectManagerApp:
             if not data:
                 return
             data["task_id"] = task["task_id"]
-            self.repository.upsert_task(
+            self._guarded_write("upsert_task",
                 data,
                 self.config.user_name,
                 expected_updated_at=task.get("updated_at", ""),
@@ -1889,7 +1918,7 @@ class ProjectManagerApp:
         if not self._begin_edit():
             return
         try:
-            self.repository.delete_task(
+            self._guarded_write("delete_task",
                 task["task_id"],
                 self.config.user_name,
                 expected_updated_at=task.get("updated_at", ""),
@@ -1909,7 +1938,7 @@ class ProjectManagerApp:
             data = self._show_employee_dialog()
             if not data:
                 return
-            self.repository.upsert_employee(data, self.config.user_name)
+            self._guarded_write("upsert_employee", data, self.config.user_name)
             self.status_message.set("Collaborateur enregistre.")
             self.refresh_all()
         except ConflictError as exc:
@@ -1930,7 +1959,7 @@ class ProjectManagerApp:
             if not data:
                 return
             data["employee_id"] = employee["employee_id"]
-            self.repository.upsert_employee(
+            self._guarded_write("upsert_employee",
                 data,
                 self.config.user_name,
                 expected_updated_at=employee.get("updated_at", ""),
@@ -1953,7 +1982,7 @@ class ProjectManagerApp:
         if not self._begin_edit():
             return
         try:
-            self.repository.delete_employee(
+            self._guarded_write("delete_employee",
                 employee["employee_id"],
                 self.config.user_name,
                 expected_updated_at=employee.get("updated_at", ""),
@@ -1981,7 +2010,7 @@ class ProjectManagerApp:
             )
             if not data:
                 return
-            self.repository.upsert_event(data, self.config.user_name)
+            self._guarded_write("upsert_event", data, self.config.user_name)
             self.status_message.set("Indisponibilite enregistree.")
             self.refresh_all()
         except ConflictError as exc:
@@ -2005,7 +2034,7 @@ class ProjectManagerApp:
             )
             if not data:
                 return
-            self.repository.upsert_event(data, self.config.user_name)
+            self._guarded_write("upsert_event", data, self.config.user_name)
             self.status_message.set("Rendez-vous entreprise enregistre.")
             self.refresh_all()
         except ConflictError as exc:
@@ -2026,7 +2055,7 @@ class ProjectManagerApp:
             if not data:
                 return
             data["event_id"] = event["event_id"]
-            self.repository.upsert_event(
+            self._guarded_write("upsert_event",
                 data,
                 self.config.user_name,
                 expected_updated_at=event.get("updated_at", ""),
@@ -2049,7 +2078,7 @@ class ProjectManagerApp:
         if not self._begin_edit():
             return
         try:
-            self.repository.delete_event(
+            self._guarded_write("delete_event",
                 event["event_id"],
                 self.config.user_name,
                 expected_updated_at=event.get("updated_at", ""),
@@ -3004,13 +3033,11 @@ class ProjectManagerApp:
         # coutent deux allers-retours et peuvent se contredire.
         state = self.edit_lock.read_state()
 
-        if state.is_unknown:
-            self.lock_status_message.set(
-                "Etat du verrou illisible: edition.lock est en cours de synchronisation "
-                "ou le dossier partage est injoignable. Ne modifiez rien tant que ce "
-                "message reste affiche."
-            )
-            self.lock_button.configure(text="Reessayer")
+        # Sans verrou distant Proton, aucune ecriture n'est permise : l'etat du
+        # fichier partage n'a alors plus aucune importance.
+        if not self.collaboration_ready:
+            self.lock_status_message.set(f"Lecture seule. {self.collaboration_message}")
+            self.lock_button.configure(text="Se reconnecter a Proton")
             self._set_lock_banner_colors("#FEE2E2", "#991B1B")
             return
 
@@ -3027,13 +3054,6 @@ class ProjectManagerApp:
                 "et la rendent a la fermeture."
             )
             self.lock_button.configure(text="Prendre la main")
-            self._set_lock_banner_colors("#FEF3C7", "#92400E")
-        elif state.is_stale():
-            message = (
-                f"Verrou inactif detenu par {state.holder_label()} depuis "
-                f"{format_datetime_display(state.acquired_at)}. Vous pouvez reprendre la main."
-            )
-            self.lock_button.configure(text="Reprendre la main")
             self._set_lock_banner_colors("#FEF3C7", "#92400E")
         else:
             message = (
@@ -3114,59 +3134,31 @@ class ProjectManagerApp:
                 self.status_message.set("Version a jour, edition de nouveau possible.")
             return
 
-        state = self.edit_lock.read_state()
-        if state.is_unknown:
-            messagebox.showwarning(
-                APP_NAME,
-                "L'etat du verrou n'a pas pu etre lu. Le fichier edition.lock est "
-                "peut-etre en cours de synchronisation, ou le dossier partage est "
-                "injoignable.\n\nReessayez dans quelques instants.",
-            )
-            self.refresh_lock_banner()
+        # Proton indisponible : le bouton sert a se reconnecter, pas a editer.
+        if not self.collaboration_ready:
+            self._reconnect_proton()
             return
 
+        state = self.edit_lock.read_state()
         if self._state_is_mine(state):
+            self._release_proton_lock()
             self.edit_lock.release()
             self.status_message.set("Verrou libere.")
             self.refresh_lock_banner()
             return
 
-        if state.is_free:
-            if self.edit_lock.acquire("manuel"):
-                self.status_message.set("Vous avez la main sur l'edition.")
-            else:
-                messagebox.showinfo(
-                    APP_NAME,
-                    "Un autre poste vient de prendre la main. Reessayez dans quelques instants.",
-                )
-        elif state.is_stale():
-            if self._offer_stale_takeover(state):
-                if self.edit_lock.acquire("manuel", force=True):
-                    self.status_message.set("Vous avez repris la main sur l'edition.")
-        else:
-            self._offer_lock_request(state)
+        # La prise passe par le mutex distant ; edition.lock ne fait que
+        # transcrire le resultat pour la banniere.
+        if self._take_proton_lock("manuel"):
+            self.edit_lock.acquire("manuel")
+            self.status_message.set("Vous avez la main sur l'edition.")
 
         self.refresh_lock_banner()
 
-    def _offer_lock_request(self, state) -> None:
-        if messagebox.askyesno(
-            APP_NAME,
-            f"Edition en cours par {state.holder_label()} depuis "
-            f"{format_datetime_display(state.acquired_at)}.\n\nDemander la main ?",
-        ):
-            self.edit_lock.request()
-            self.status_message.set("Demande de verrou envoyee.")
-
-    def _offer_stale_takeover(self, state) -> bool:
-        return messagebox.askyesno(
-            APP_NAME,
-            f"Le verrou est detenu par {state.holder_label()} mais inactif depuis "
-            f"{format_datetime_display(state.heartbeat or state.acquired_at)}.\n\n"
-            "Reprendre la main ?",
-        )
-
     def _heartbeat_tick(self):
         try:
+            if self._cli_busy:
+                return
             if self.edit_lock and self.edit_lock.holds_lock():
                 # Delai d'attente court : ce code tourne sur le thread Tk, un
                 # dossier Proton fige ne doit pas geler l'interface.
@@ -3206,10 +3198,368 @@ class ProjectManagerApp:
             if self.edit_lock and self.edit_lock.holds_lock():
                 self.edit_lock.release()
         finally:
-            self.root.destroy()
+            try:
+                # Un arret normal ne doit jamais laisser un verrou distant en
+                # place : le poste suivant devrait sinon forcer la reprise.
+                self._release_proton_lock()
+            finally:
+                self.root.destroy()
+
+    # ------------------------------------------------------------------
+    # Verrou distant Proton
+    # ------------------------------------------------------------------
+
+    def _build_proton(self) -> None:
+        """Construit le client CLI et le gestionnaire de verrou depuis la config."""
+        self.proton_cli = None
+        self.lock_manager = None
+        self.write_guard = None
+        self.collaboration_ready = False
+
+        exe = locate_cli(self.config.proton_cli_path)
+        if exe is None:
+            self.collaboration_message = (
+                "proton-drive.exe est introuvable. Il doit se trouver a cote de "
+                "NSoftProjectManager.exe."
+            )
+            return
+        self.proton_cli = ProtonCli(exe)
+
+        if not self.config.proton_remote_lock_dir:
+            self.collaboration_message = (
+                "Le dossier de verrous Proton n'est pas encore configure."
+            )
+            return
+
+        self.lock_manager = ProtonLockManager(
+            self.proton_cli, self.config.proton_remote_lock_dir
+        )
+        if self.repository:
+            self.write_guard = WriteGuard(self.repository, self.lock_manager)
+
+    def _run_with_progress(self, message: str, work):
+        """Execute un appel CLI hors du thread Tk, derriere une fenetre d'attente.
+
+        Le CLI met couramment une a trois secondes : l'appeler directement sur
+        le thread Tk figerait l'interface. La fenetre modale rend l'attente
+        visible et garde la boucle d'evenements vivante.
+        """
+        window = tk.Toplevel(self.root)
+        window.title(APP_NAME)
+        window.transient(self._dialog_parent())
+        window.resizable(False, False)
+        ttk.Label(window, text=message, padding=20).pack()
+        progress = ttk.Progressbar(window, mode="indeterminate", length=260)
+        progress.pack(padx=20, pady=(0, 20))
+        progress.start(12)
+        window.update_idletasks()
+        window.grab_set()
+
+        was_busy = self._cli_busy
+        self._cli_busy = True
+        box = {}
+
+        def worker() -> None:
+            try:
+                box["value"] = work()
+            except Exception as error:  # remonte comme un echec, jamais en trace
+                box["error"] = error
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            while thread.is_alive():
+                self.root.update()
+                thread.join(0.05)
+        finally:
+            self._cli_busy = was_busy
+            progress.stop()
+            window.grab_release()
+            window.destroy()
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def _run_cli_async(self, work, on_done) -> None:
+        """Execute un appel CLI hors du thread Tk, sans rien bloquer.
+
+        Sert aux verifications de fond : la fenetre reste utilisable et aucune
+        boite ne s'ouvre. Les actions declenchees par l'utilisateur passent au
+        contraire par _run_with_progress, qui montre l'attente.
+        """
+
+        def worker() -> None:
+            try:
+                value = work()
+            except Exception as error:
+                value = error
+            try:
+                self.root.after(0, lambda: on_done(value))
+            except (tk.TclError, RuntimeError):
+                # Fenetre fermee pendant la verification : il n'y a plus
+                # personne a prevenir, et surtout rien a signaler a l'utilisateur.
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _check_collaboration_async(self) -> None:
+        """Preflight de fond : executable, session Proton et chemin distant."""
+        if self.lock_manager is None:
+            self.collaboration_ready = False
+            self._refresh_lock_banner_safe()
+            return
+
+        def done(outcome) -> None:
+            if isinstance(outcome, Exception):
+                self.collaboration_ready = False
+                self.collaboration_message = f"Proton Drive injoignable ({outcome})."
+            else:
+                self.collaboration_ready = outcome.may_write
+                if not outcome.may_write:
+                    self.collaboration_message = outcome.message
+            self._refresh_lock_banner_safe()
+
+        self._run_cli_async(self.lock_manager.preflight, done)
+
+    def _check_collaboration(self) -> None:
+        """Preflight visible, apres une action de l'utilisateur."""
+        if self.lock_manager is None:
+            self.collaboration_ready = False
+            self._refresh_lock_banner_safe()
+            return
+        try:
+            outcome = self._run_with_progress(
+                "Verification de Proton Drive...", self.lock_manager.preflight
+            )
+        except Exception as error:
+            self.collaboration_ready = False
+            self.collaboration_message = f"Proton Drive injoignable ({error})."
+            self._refresh_lock_banner_safe()
+            return
+        self.collaboration_ready = bool(outcome and outcome.may_write)
+        if not self.collaboration_ready:
+            self.collaboration_message = outcome.message if outcome else ""
+        self._refresh_lock_banner_safe()
+
+    def _reconnect_proton(self) -> None:
+        """Relance l'authentification Proton, puis reverifie."""
+        if self.proton_cli is None:
+            messagebox.showwarning(APP_NAME, self.collaboration_message)
+            return
+        if not self.config.proton_remote_lock_dir:
+            self._configure_proton_lock_dir()
+            return
+        if not messagebox.askyesno(
+            APP_NAME,
+            "La connexion a Proton Drive va s'ouvrir dans votre navigateur.\n\n"
+            "Continuer ?",
+        ):
+            return
+        self._run_with_progress(
+            "Connexion a Proton Drive dans le navigateur...", self.proton_cli.login
+        )
+        self._check_collaboration()
+        if self.collaboration_ready:
+            self.status_message.set("Proton Drive connecte.")
+
+    def _take_proton_lock(self, mode: str = "auto") -> bool:
+        """Prend le mutex distant puis verifie la fraicheur de la copie locale.
+
+        Les deux sont necessaires : le mutex empeche deux postes d'ecrire en
+        meme temps, la fraicheur empeche d'ecrire par-dessus des modifications
+        qui n'ont pas encore ete livrees par Proton Drive.
+        """
+        if self.lock_manager is None or self.write_guard is None:
+            return False
+
+        outcome = self._run_with_progress(
+            "Verrouillage en cours...", self.lock_manager.acquire
+        )
+
+        if outcome.result is LockResult.ALREADY_LOCKED:
+            return self._offer_forced_unlock(outcome)
+        if not outcome.may_write:
+            messagebox.showwarning(
+                APP_NAME,
+                f"Modification impossible: {outcome.message}",
+                parent=self._dialog_parent(),
+            )
+            return False
+
+        if self._wait_for_freshness():
+            return True
+
+        # Fraicheur non prouvee : on rend le verrou plutot que de le garder.
+        self._release_proton_lock()
+        return False
+
+    def _wait_for_freshness(self) -> bool:
+        """Attend que la copie locale corresponde au jalon distant."""
+        deadline = datetime.now() + timedelta(seconds=FRESHNESS_TIMEOUT_SECONDS)
+        message = "Verification des donnees..."
+        while True:
+            state = self._run_with_progress(
+                message, self.write_guard.check_freshness
+            )
+            if state is FreshnessState.FRESH:
+                return True
+            if state is FreshnessState.UNKNOWN:
+                messagebox.showwarning(
+                    APP_NAME,
+                    "L'etat des donnees partagees n'est pas coherent: la copie "
+                    "locale ne correspond a aucune version connue du serveur.\n\n"
+                    "Modification impossible. Relancez l'application, et si le "
+                    "message persiste, prevenez l'equipe avant d'ecrire.",
+                    parent=self._dialog_parent(),
+                )
+                return False
+            if datetime.now() >= deadline:
+                messagebox.showwarning(
+                    APP_NAME,
+                    "Les dernieres modifications d'un autre poste ne sont pas "
+                    "encore arrivees sur cet ordinateur.\n\n"
+                    "Modification impossible pour l'instant: ecrire maintenant "
+                    "effacerait leur travail. Reessayez dans quelques minutes.",
+                    parent=self._dialog_parent(),
+                )
+                return False
+            message = "Synchronisation Proton en cours..."
+            # Attente courte, boucle d'evenements gardee vivante : root.after
+            # sans rappel bloquerait entierement l'interface pendant ce delai.
+            until = time.monotonic() + FRESHNESS_POLL_SECONDS
+            while time.monotonic() < until:
+                self.root.update()
+                time.sleep(0.05)
+
+    def _offer_forced_unlock(self, outcome) -> bool:
+        """Verrou distant tenu par un autre poste.
+
+        La demande de main reste la voie normale : elle previent le detenteur,
+        qui libere d'un clic. Le deverrouillage force n'est propose qu'ensuite,
+        pour le seul cas ou le poste detenteur ne repond plus.
+        """
+        holder = outcome.holder.label() if outcome.holder else "un autre poste"
+
+        if messagebox.askyesno(
+            APP_NAME,
+            f"L'edition est verrouillee par {holder}.\n\nDemander la main ?",
+            parent=self._dialog_parent(),
+        ):
+            if self.edit_lock:
+                self.edit_lock.request()
+            self.status_message.set("Demande de verrou envoyee.")
+            return False
+
+        if not messagebox.askyesno(
+            APP_NAME,
+            f"Forcer le deverrouillage du verrou de {holder} ?\n\n"
+            "A ne faire que si ce poste a ete arrete brutalement et que personne "
+            "n'edite. Les modifications en cours de ce poste seraient perdues.",
+            parent=self._dialog_parent(),
+        ):
+            return False
+
+        self._run_with_progress(
+            "Deverrouillage force...", self.lock_manager.force_release
+        )
+        retaken = self._run_with_progress(
+            "Verrouillage en cours...", self.lock_manager.acquire
+        )
+        if not retaken.may_write:
+            messagebox.showwarning(
+                APP_NAME,
+                f"Le verrou n'a pas pu etre repris: {retaken.message}",
+                parent=self._dialog_parent(),
+            )
+            return False
+        if self._wait_for_freshness():
+            return True
+        self._release_proton_lock()
+        return False
+
+    def _release_proton_lock(self) -> None:
+        if self.lock_manager is None or not self.lock_manager.holds_lock:
+            return
+        try:
+            self._run_with_progress(
+                "Liberation du verrou...", self.lock_manager.release
+            )
+        except Exception:
+            # La liberation est un menage : son echec ne doit jamais remonter
+            # dans un chemin d'edition qui, lui, s est bien termine.
+            pass
+
+    def _configure_proton_lock_dir(self) -> None:
+        """Decouvre le dossier de verrous distant et le confirme en une question."""
+        if self.proton_cli is None or not self.config.shared_data_folder:
+            return
+        folder_name = Path(self.config.shared_data_folder).name
+        candidates = self._run_with_progress(
+            "Recherche du dossier partage sur Proton Drive...",
+            lambda: discover_lock_dir(self.proton_cli, folder_name),
+        )
+
+        chosen = ""
+        if candidates and messagebox.askyesno(
+            APP_NAME,
+            f"Dossier partage trouve sur Proton Drive:\n\n{candidates[0]}\n\n"
+            "Est-ce correct ?",
+        ):
+            chosen = candidates[0]
+
+        if not chosen:
+            chosen = simpledialog.askstring(
+                APP_NAME,
+                "Chemin Proton du dossier partage, termine par "
+                f"/{LOCK_DIR_NAME}\n\n"
+                "Exemple: /shared-with-me/Projets NSoft/" + LOCK_DIR_NAME,
+                parent=self.root,
+            ) or ""
+            chosen = chosen.strip()
+        if not chosen:
+            return
+
+        parent, _, name = chosen.rpartition("/")
+        if parent and name:
+            # Echec ignore : le dossier existe peut-etre deja, le preflight tranche.
+            self._run_with_progress(
+                "Preparation du dossier de verrous...",
+                lambda: self.proton_cli.create_folder(parent, name),
+            )
+
+        self.config.proton_cli_path = str(self.proton_cli.exe_path)
+        self.config.proton_remote_lock_dir = chosen
+        self.config.collaboration_enabled = True
+        save_config(self.config)
+        self._build_proton()
+        self._check_collaboration()
+
+    def _guarded_write(self, method_name: str, *args, **kwargs):
+        """Publie la generation distante, ecrit, puis jalonne la copie locale.
+
+        L'ordre compte : le jalon part avant l'ecriture. Publier apres
+        laisserait une fenetre de panne ou une ecriture terminee ne serait
+        jamais annoncee, et les autres postes se croiraient a jour.
+        """
+        if self.write_guard is None:
+            raise ConflictError(
+                "Le verrou Proton n'est pas disponible: enregistrement refuse "
+                "pour ne pas creer de doublon."
+            )
+        ticket = self._run_with_progress(
+            "Publication de la version...", self.write_guard.begin_write
+        )
+        if ticket is None:
+            raise ConflictError(
+                "La nouvelle version n'a pas pu etre annoncee a Proton Drive: "
+                "enregistrement refuse pour ne pas creer de doublon."
+            )
+        result = getattr(self.repository, method_name)(*args, **kwargs)
+        self.write_guard.complete_write(ticket)
+        return result
 
     def _begin_edit(self) -> bool:
-        """Prend le verrou si necessaire. Retourne False si l'edition est impossible."""
+        """Prend le verrou distant si necessaire. False si l'edition est impossible."""
         if not self.repository or not self.edit_lock:
             return False
 
@@ -3218,40 +3568,28 @@ class ProjectManagerApp:
             messagebox.showwarning(APP_NAME, self._version_block_message())
             return False
 
-        state = self.edit_lock.read_state()
-        if state.is_unknown:
+        if not self.collaboration_ready:
             messagebox.showwarning(
                 APP_NAME,
-                "L'etat du verrou n'a pas pu etre lu: edition.lock est peut-etre en "
-                "cours de synchronisation, ou le dossier partage est injoignable.\n\n"
-                "Modification impossible pour l'instant. Reessayez dans quelques "
-                "instants.",
+                f"Modification impossible: {self.collaboration_message}\n\n"
+                "Sans le verrou Proton, deux postes pourraient ecrire en meme "
+                "temps et Proton Drive creerait des doublons.",
             )
-            self._refresh_lock_banner_safe()
             return False
 
-        if self._state_is_mine(state):
+        # Verrou distant deja tenu par ce poste (bouton Prendre la main) : le
+        # formulaire s'ouvre sans nouvel appel reseau.
+        if self.lock_manager and self.lock_manager.holds_lock and self._state_is_mine(
+            self.edit_lock.read_state()
+        ):
             self._auto_lock_stack.append(False)
             return True
 
-        force = False
-        if not state.is_free:
-            if not state.is_stale():
-                self._offer_lock_request(state)
-                self.refresh_lock_banner()
-                return False
-            if not self._offer_stale_takeover(state):
-                return False
-            force = True
-
-        if not self.edit_lock.acquire("auto", force=force):
-            messagebox.showinfo(
-                APP_NAME,
-                "Un autre poste vient de prendre la main. Reessayez dans quelques instants.",
-            )
+        if not self._take_proton_lock("auto"):
             self.refresh_lock_banner()
             return False
 
+        self.edit_lock.acquire("auto")
         self._auto_lock_stack.append(True)
         # Une erreur d'affichage ne doit pas sortir d'ici : l'appelant n'aurait
         # jamais atteint son try/finally et le verrou resterait pris.
@@ -3264,6 +3602,7 @@ class ProjectManagerApp:
         acquired_here = self._auto_lock_stack.pop()
         if acquired_here and self.edit_lock and self.edit_lock.mode == "auto":
             self.edit_lock.release()
+            self._release_proton_lock()
         self.refresh_lock_banner()
 
     def _dialog_parent(self):
@@ -3277,45 +3616,18 @@ class ProjectManagerApp:
     def _offer_inline_lock_retake(self) -> bool:
         """Propose de reprendre la main sans fermer le formulaire ouvert.
 
-        Retourne True si la main est de nouveau a ce poste et que l'enregistrement
-        peut se poursuivre.
+        Delegue a _take_proton_lock : c'est lui qui nomme le detenteur d'apres
+        le serveur, propose la demande de main puis, seulement ensuite, le
+        deverrouillage force.
         """
-        if not self.edit_lock:
+        if not self.edit_lock or not self.collaboration_ready:
             return False
-
-        state = self.edit_lock.read_state()
-        if state.is_unknown:
+        mode = self.edit_lock.mode or "auto"
+        if not self._take_proton_lock(mode):
             return False
-
-        if state.is_free:
-            question = (
-                "La main sur l'edition n'est plus detenue par ce poste.\n\n"
-                "Reprendre la main et enregistrer maintenant ?"
-            )
-            force = False
-        else:
-            holder = state.holder_label() or "un autre poste"
-            if state.is_stale():
-                question = (
-                    f"{holder} detient la main mais son poste est inactif depuis "
-                    f"{format_datetime_display(state.heartbeat or state.acquired_at)}.\n\n"
-                    "Reprendre la main et enregistrer maintenant ?"
-                )
-                force = True
-            else:
-                question = (
-                    f"{holder} a pris la main sur l'edition.\n\n"
-                    "Tenter de reprendre la main et enregistrer maintenant ?"
-                )
-                force = False
-
-        if not messagebox.askyesno(APP_NAME, question, parent=self._dialog_parent()):
-            return False
-
         # On conserve le mode courant : une prise "auto" reste liberee par
         # _end_edit a la fermeture du formulaire, une prise "manuel" reste tenue.
-        if not self.edit_lock.acquire(self.edit_lock.mode or "auto", force=force):
-            return False
+        self.edit_lock.acquire(mode)
         self._refresh_lock_banner_safe()
         return True
 
@@ -3358,7 +3670,9 @@ class ProjectManagerApp:
 
     def _periodic_refresh(self):
         try:
-            if self.repository:
+            # Pendant un appel CLI, la boucle imbriquee declencherait ce rappel
+            # au milieu d'une prise de verrou : on saute ce tour.
+            if self.repository and not self._cli_busy:
                 # Un collegue peut installer une version plus recente en cours de
                 # session : sans cette relecture, ce poste continuerait d'ecrire
                 # jusqu'a son prochain demarrage.
