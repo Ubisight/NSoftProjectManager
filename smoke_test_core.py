@@ -7,6 +7,7 @@ from pathlib import Path
 
 from nsoft_project_manager.editlock import EditLock, LockState
 from nsoft_project_manager.freshness import FreshnessState, evaluate_freshness
+from nsoft_project_manager.writeguard import WriteGuard
 from nsoft_project_manager.protoncli import CliOutcome, ProtonCli, node_name
 from nsoft_project_manager.protonlock import (
     LockResult,
@@ -317,6 +318,55 @@ def test_freshness_unknown_when_same_counter_different_write() -> None:
         # Deux postes ont publie la meme generation : etat inexplicable.
         stamp = Stamp(3, "bbb", "stamp-000003-bbb")
         assert evaluate_freshness(repository, stamp) is FreshnessState.UNKNOWN
+
+
+def test_config_roundtrip_keeps_proton_fields() -> None:
+    from nsoft_project_manager.config import AppConfig
+
+    config = AppConfig(
+        shared_data_folder="C:/partage",
+        user_name="Marie",
+        proton_cli_path="C:/app/proton-drive.exe",
+        proton_remote_lock_dir="/shared-with-me/Projets/.nsoft-locks",
+        collaboration_enabled=True,
+    )
+    assert config.proton_remote_lock_dir.endswith(".nsoft-locks")
+    assert config.collaboration_enabled is True
+
+
+def test_write_guard_publishes_before_local_write() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_guard_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        manager, _ = _lock_manager([
+            (0, "[]", ""),   # read_stamp de check_freshness : aucun jalon
+            (0, "[]", ""),   # read_stamp de begin_write
+            (0, "", ""),     # create-folder du jalon de generation 1
+        ])
+        guard = WriteGuard(repository, manager)
+        assert guard.check_freshness() is FreshnessState.FRESH
+        ticket = guard.begin_write()
+        assert ticket is not None
+        assert ticket.generation == 1
+        # Le jalon distant est publie avant que meta.json ne bouge.
+        assert repository.local_generation() == (0, "")
+        guard.complete_write(ticket)
+        assert repository.local_generation() == (1, ticket.write_id)
+        assert repository.hashes_match() is True
+
+
+def test_write_guard_refuses_when_publish_fails() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_guard2_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        manager, _ = _lock_manager([
+            (0, "[]", ""),
+            (1, "", "echec"),
+        ])
+        guard = WriteGuard(repository, manager)
+        assert guard.begin_write() is None
+        # Rien ne doit avoir ete jalonne localement.
+        assert repository.local_generation() == (0, "")
 
 
 def test_split_and_join_ids() -> None:
@@ -666,6 +716,9 @@ def run() -> None:
     test_freshness_unknown_when_local_ahead_of_remote()
     test_freshness_unknown_when_meta_is_corrupt()
     test_freshness_unknown_when_same_counter_different_write()
+    test_config_roundtrip_keeps_proton_fields()
+    test_write_guard_publishes_before_local_write()
+    test_write_guard_refuses_when_publish_fails()
     test_split_and_join_ids()
     test_parse_timestamp()
     test_conflict_detection()
