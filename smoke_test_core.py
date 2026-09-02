@@ -7,6 +7,12 @@ from pathlib import Path
 
 from nsoft_project_manager.editlock import EditLock, LockState
 from nsoft_project_manager.protoncli import CliOutcome, ProtonCli, node_name
+from nsoft_project_manager.protonlock import (
+    LockResult,
+    ProtonLockManager,
+    Stamp,
+    parse_stamp,
+)
 from nsoft_project_manager.storage import (
     ConflictError,
     CsvRepository,
@@ -80,6 +86,119 @@ def test_cli_empty_listing_is_ok() -> None:
     result = cli.list_nodes("/my-files/.nsoft-locks")
     assert result.ok is True
     assert result.nodes() == []
+
+
+LOCK_DIR = "/my-files/Projets/.nsoft-locks"
+
+
+def _lock_manager(responses):
+    runner = _fake_runner(responses)
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    manager = ProtonLockManager(cli, LOCK_DIR)
+    return manager, runner
+
+
+def test_acquire_succeeds_on_folder_creation() -> None:
+    manager, runner = _lock_manager([(0, "", "")])
+    outcome = manager.acquire()
+    assert outcome.result is LockResult.ACQUIRED
+    assert outcome.may_write is True
+    assert runner.calls[0][1:] == [
+        "filesystem",
+        "create-folder",
+        LOCK_DIR,
+        "edition",
+    ]
+
+
+def test_acquire_already_locked_is_classified_by_listing() -> None:
+    listing = '[{"name":{"ok":true,"value":"edition"},"type":"folder",'
+    listing += '"nameAuthor":{"ok":true,"value":"marie@nsoft.fr"},'
+    listing += '"creationTime":"2026-09-02T14:02:00.000Z"}]'
+    manager, runner = _lock_manager([
+        (1, "", "A file or folder with that name already exists"),
+        (0, listing, ""),
+    ])
+    outcome = manager.acquire()
+    assert outcome.result is LockResult.ALREADY_LOCKED
+    assert outcome.may_write is False
+    assert outcome.holder is not None
+    assert outcome.holder.email == "marie@nsoft.fr"
+    # La creation reste l'unique porte atomique : elle precede la lecture.
+    assert runner.calls[0][2] == "create-folder"
+    assert runner.calls[1][2] == "list"
+
+
+def test_acquire_network_error_when_listing_also_fails() -> None:
+    manager, _ = _lock_manager([
+        (1, "", "peu importe"),
+        (1, "", "peu importe"),
+    ])
+    outcome = manager.acquire()
+    assert outcome.result is LockResult.NETWORK_ERROR
+    assert outcome.may_write is False
+
+
+def test_acquire_retries_once_when_lock_absent_after_failure() -> None:
+    manager, _ = _lock_manager([
+        (1, "", "erreur transitoire"),
+        (0, "[]", ""),
+        (0, "", ""),
+    ])
+    outcome = manager.acquire()
+    assert outcome.result is LockResult.ACQUIRED
+
+
+def test_acquire_cli_unavailable() -> None:
+    def runner(args, timeout_seconds):
+        raise OSError("exe absent")
+
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    outcome = ProtonLockManager(cli, LOCK_DIR).acquire()
+    assert outcome.result is LockResult.CLI_UNAVAILABLE
+    assert outcome.may_write is False
+
+
+def test_parse_stamp() -> None:
+    assert parse_stamp("stamp-000007-abc123") == Stamp(7, "abc123", "stamp-000007-abc123")
+    assert parse_stamp("edition") is None
+    assert parse_stamp("stamp-nope-abc") is None
+
+
+def test_read_stamp_takes_highest_counter() -> None:
+    listing = (
+        '[{"name":{"ok":true,"value":"stamp-000002-bbb"},"type":"folder"},'
+        '{"name":{"ok":true,"value":"stamp-000010-ccc"},"type":"folder"},'
+        '{"name":{"ok":true,"value":"edition"},"type":"folder"}]'
+    )
+    manager, _ = _lock_manager([(0, listing, "")])
+    stamp = manager.read_stamp()
+    assert stamp is not None
+    assert stamp.counter == 10
+    assert stamp.write_id == "ccc"
+
+
+def test_publish_generation_creates_next_counter() -> None:
+    manager, runner = _lock_manager([(0, "", "")])
+    ticket = manager.publish_generation(Stamp(4, "old", "stamp-000004-old"))
+    assert ticket is not None
+    assert ticket.generation == 5
+    created = runner.calls[0][4]
+    assert created.startswith("stamp-000005-")
+    assert created.endswith(ticket.write_id)
+
+
+def test_publish_generation_from_nothing_starts_at_one() -> None:
+    manager, runner = _lock_manager([(0, "", "")])
+    ticket = manager.publish_generation(None)
+    assert ticket is not None
+    assert ticket.generation == 1
+    assert runner.calls[0][4].startswith("stamp-000001-")
+
+
+def test_publish_generation_returns_none_on_failure() -> None:
+    manager, _ = _lock_manager([(1, "", "echec")])
+    assert manager.publish_generation(None) is None
 
 
 def test_split_and_join_ids() -> None:
@@ -408,6 +527,16 @@ def run() -> None:
     test_cli_failure_is_not_parsed_as_text()
     test_cli_unavailable_when_runner_raises()
     test_cli_empty_listing_is_ok()
+    test_acquire_succeeds_on_folder_creation()
+    test_acquire_already_locked_is_classified_by_listing()
+    test_acquire_network_error_when_listing_also_fails()
+    test_acquire_retries_once_when_lock_absent_after_failure()
+    test_acquire_cli_unavailable()
+    test_parse_stamp()
+    test_read_stamp_takes_highest_counter()
+    test_publish_generation_creates_next_counter()
+    test_publish_generation_from_nothing_starts_at_one()
+    test_publish_generation_returns_none_on_failure()
     test_split_and_join_ids()
     test_parse_timestamp()
     test_conflict_detection()
