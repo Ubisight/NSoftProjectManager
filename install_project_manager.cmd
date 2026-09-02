@@ -7,13 +7,25 @@ set "DESKTOP_DIR=%USERPROFILE%\Desktop"
 
 if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
 
-if exist "%SOURCE_DIR%dist\NSoftProjectManager.exe" (
-  copy /Y "%SOURCE_DIR%dist\NSoftProjectManager.exe" "%TARGET_DIR%\NSoftProjectManager.exe" >nul
+rem Livraison en dossier: l'application et le CLI Proton voyagent ensemble.
+if exist "%SOURCE_DIR%NSoftProjectManager.exe" (
+  xcopy /E /I /Y "%SOURCE_DIR%*" "%TARGET_DIR%" >nul
+  set "TARGET_PATH=%TARGET_DIR%\NSoftProjectManager.exe"
+) else if exist "%SOURCE_DIR%dist\NSoftProjectManager\NSoftProjectManager.exe" (
+  xcopy /E /I /Y "%SOURCE_DIR%dist\NSoftProjectManager" "%TARGET_DIR%" >nul
   set "TARGET_PATH=%TARGET_DIR%\NSoftProjectManager.exe"
 ) else (
   copy /Y "%SOURCE_DIR%main.py" "%TARGET_DIR%\main.py" >nul
   xcopy /E /I /Y "%SOURCE_DIR%nsoft_project_manager" "%TARGET_DIR%\nsoft_project_manager" >nul
   set "TARGET_PATH=%TARGET_DIR%\main.py"
+)
+
+if not exist "%TARGET_DIR%\proton-drive.exe" (
+  echo.
+  echo ATTENTION: proton-drive.exe n'a pas ete installe.
+  echo L'application restera en lecture seule: sans le verrou Proton, deux
+  echo postes pourraient ecrire en meme temps et creer des doublons.
+  echo.
 )
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
@@ -39,5 +51,8 @@ echo.
 echo Installation terminee.
 echo Lanceur: "%DESKTOP_DIR%\NSoft Project Manager.lnk"
 echo Dossier local: "%TARGET_DIR%"
+echo.
+echo Au premier lancement, connectez-vous a Proton Drive quand l'application
+echo vous le demande: le navigateur s'ouvrira une seule fois.
 echo.
 pause

@@ -581,6 +581,13 @@ def test_edit_lock_is_display_metadata_only() -> None:
         assert lock.read_state().is_free is True
 
 
+def test_app_version_is_the_new_floor() -> None:
+    """Le palier passe a 0.4.0 : un poste en 0.3.0 ecrirait sans verrou distant."""
+    from nsoft_project_manager import APP_VERSION
+
+    assert APP_VERSION == "0.4.0"
+
+
 def test_parse_app_version() -> None:
     assert parse_app_version("0.3.0") == (0, 3, 0)
     assert parse_app_version(" 0.3.0 ") == (0, 3, 0)
@@ -678,6 +685,7 @@ def run() -> None:
     test_lock_reacquire_preserves_requests()
     test_lock_heartbeat_refreshes()
     test_delete_conflict()
+    test_app_version_is_the_new_floor()
     test_parse_app_version()
     test_min_app_version_seeds_and_raises()
     test_min_app_version_unreadable_meta()

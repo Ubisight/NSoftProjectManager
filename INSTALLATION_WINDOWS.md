@@ -77,3 +77,29 @@ L'executable obtenu se trouve dans :
 ```text
 dist\NSoftProjectManager.exe
 ```
+
+
+## Proton Drive : ce que chaque utilisateur doit faire
+
+`proton-drive.exe` est **livre avec l'application**. Aucune installation
+separee n'est necessaire, et il ne faut pas le deplacer : il doit rester a cote
+de `NSoftProjectManager.exe`.
+
+Au premier lancement, chaque utilisateur se connecte une fois a Proton Drive :
+
+1. l'application propose la connexion ;
+2. le navigateur s'ouvre sur la page Proton ;
+3. la session est ensuite conservee par le gestionnaire d'identifiants Windows.
+
+L'application repere seule le dossier de verrous distant correspondant au
+dossier partage, et demande une seule confirmation.
+
+Cette connexion est a refaire si la session Proton expire ou est revoquee.
+Tant qu'elle manque, l'application reste utilisable en lecture seule.
+
+## Mise a jour groupee
+
+La version `0.4.0` change la facon dont l'edition est protegee. Un poste reste
+en `0.3.0` ecrirait sans verrou distant : il passe donc automatiquement en
+lecture seule des qu'un poste a jour ouvre le dossier partage. Prevoyez de
+mettre a jour tous les postes le meme jour.

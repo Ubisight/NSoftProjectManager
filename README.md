@@ -10,7 +10,7 @@ Application desktop Windows pour:
 - gerer plusieurs projets en parallele
 - affecter une tache a un ou plusieurs collaborateurs, et un projet a un ou plusieurs responsables
 - pre-remplir la date de debut a la date du jour lors d'une creation
-- reserver l'edition a un seul poste a la fois grace a un verrou partage
+- reserver l'edition a un seul poste a la fois grace a un verrou distant Proton
 - creer des jalons
 - gerer plusieurs dependances par tache avec une selection simple, sans touche `Ctrl`
 - suivre les echeances et les blocages
@@ -34,11 +34,12 @@ Les donnees sont enregistrees dans le dossier partage choisi par l'utilisateur:
 - `company_events.csv`
 - `activity_log.csv`
 - `meta.json`
-- `edition.lock`
+- `edition.lock` (affichage du detenteur uniquement)
 
 Les dates sont saisies et affichees au format `JJ/MM/YYYY`.
 
-Le logiciel utilise un verrou local et des ecritures atomiques pour reduire les conflits.
+L'exclusion entre postes est assuree par un verrou distant Proton. Le verrou local
+`msvcrt` et les ecritures atomiques ne protegent, eux, qu'un seul poste a la fois.
 
 Le chemin du dossier partage est memorise sur chaque PC dans la configuration locale.
 Le bouton `Enregistrer` cree une sauvegarde dans le sous-dossier `sauvegardes_nsoft`
@@ -46,18 +47,37 @@ sans redemander le chemin.
 
 ## Verrou d'edition
 
-Un fichier `edition.lock` place dans le dossier partage indique quel poste detient
-le droit de modifier les donnees. Les autres postes restent en lecture seule.
+L'exclusion entre postes repose sur le CLI officiel `proton-drive`, livre avec
+l'application. Elle ne repose **pas** sur un fichier du dossier synchronise :
+deux postes peuvent creer ou modifier un tel fichier avant que la
+synchronisation ne les departage, ce qui produisait les doublons constates.
 
-- L'ouverture d'un formulaire prend le verrou automatiquement et le rend a la fermeture.
-- Le bouton `Prendre la main` de la barre du haut conserve le verrou pour une session
-  d'edition plus longue. Il devient `Liberer la main` une fois le verrou detenu.
-- Quand un collegue detient le verrou, le bouton devient `Demander la main`. La demande
-  parvient au detenteur une fois son formulaire ferme, dans les vingt secondes, et il peut
-  liberer d'un clic.
-- Un verrou dont le poste ne donne plus signe de vie pendant cinq minutes peut etre repris,
-  apres confirmation.
+- Un dossier distant `.nsoft-locks/edition` sert de verrou. Sa creation est
+  atomique cote serveur : elle echoue si le nom existe deja.
+- Avant chaque ecriture, l'application verifie en plus que sa copie locale est
+  a jour, en comparant un jalon de generation publie sur Proton et une empreinte
+  `sha256` de chaque `CSV`. Le verrou seul ne suffirait pas : la copie locale
+  peut etre en retard de plusieurs minutes sur le serveur.
+- Si les dernieres modifications d'un collegue ne sont pas encore arrivees,
+  l'application attend, puis refuse d'enregistrer plutot que d'effacer leur
+  travail.
+- Sans verrou distant disponible (Proton injoignable, session expiree,
+  `proton-drive.exe` absent), l'application passe en **lecture seule stricte**.
+  Consultation, tableau de bord, `Gantt` et agenda restent accessibles.
+- `edition.lock` subsiste dans le dossier partage, mais seulement pour afficher
+  qui detient la main et transporter les demandes de reprise.
+- Quand un collegue detient le verrou, l'application propose d'abord de lui
+  `Demander la main`. Le deverrouillage force n'est propose qu'ensuite, pour le
+  seul cas d'un poste arrete brutalement, et nomme le detenteur d'apres le
+  serveur Proton.
 - Le verrou est libere a la fermeture de l'application.
+
+### Premier lancement
+
+Chaque poste doit s'authentifier une fois aupres de Proton Drive : le
+navigateur s'ouvre, et la session est ensuite conservee par le gestionnaire
+d'identifiants Windows. L'application repere seule `proton-drive.exe` et
+propose le dossier de verrous distant correspondant au dossier partage.
 
 ## Palier de version
 

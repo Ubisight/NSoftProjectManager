@@ -1,5 +1,11 @@
 # Conception : date de debut par defaut, collaborateurs multiples, verrou d'edition
 
+> **Obsolete sur le verrou.** Le verrou decrit ici a echoue en production :
+> `edition.lock` vit dans un dossier synchronise et n'offre aucune exclusion
+> mutuelle, et `expected_updated_at` compare a une copie locale potentiellement
+> en retard alors que `_write_csv` reecrit chaque `CSV` en entier. Voir
+> `2026-09-02-verrou-proton-cli-design.md`.
+
 Date : 2026-07-30
 Statut : valide par l'utilisateur
 

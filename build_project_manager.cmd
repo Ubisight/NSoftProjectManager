@@ -11,10 +11,29 @@ if not exist "%VENV%" (
 call "%VENV%\Scripts\activate.bat"
 python -m pip install --upgrade pip
 python -m pip install pyinstaller
-pyinstaller --noconfirm --onefile --windowed --name NSoftProjectManager "%ROOT%main.py"
+
+rem Construction en dossier: le CLI Proton est livre a cote de l'executable, a
+rem un chemin stable. Avec --onefile, les 120 Mo du CLI seraient re-extraits
+rem dans un dossier temporaire a chaque lancement.
+pyinstaller --noconfirm --onedir --windowed --name NSoftProjectManager "%ROOT%main.py"
+
+if exist "%ROOT%proton-drive.exe" (
+  copy /Y "%ROOT%proton-drive.exe" "%ROOT%dist\NSoftProjectManager\proton-drive.exe" >nul
+  echo CLI Proton inclus dans la livraison.
+) else if exist "%ROOT%dist\proton-drive.exe" (
+  copy /Y "%ROOT%dist\proton-drive.exe" "%ROOT%dist\NSoftProjectManager\proton-drive.exe" >nul
+  echo CLI Proton inclus dans la livraison.
+) else (
+  echo.
+  echo ATTENTION: proton-drive.exe est introuvable.
+  echo Sans lui, l'application restera en lecture seule sur tous les postes.
+  echo Telechargez-le sur proton.me/drive/download, placez-le a la racine du
+  echo projet, puis relancez cette construction.
+)
 
 echo.
 echo Build termine.
-echo Executable: "%ROOT%dist\NSoftProjectManager.exe"
+echo Dossier a livrer: "%ROOT%dist\NSoftProjectManager"
+echo Executable: "%ROOT%dist\NSoftProjectManager\NSoftProjectManager.exe"
 echo.
 pause
