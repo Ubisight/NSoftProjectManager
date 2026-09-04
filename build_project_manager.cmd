@@ -31,6 +31,10 @@ if exist "%ROOT%proton-drive.exe" (
   echo projet, puis relancez cette construction.
 )
 
+rem Le dossier livre doit contenir son propre installateur: c'est lui qu'on
+rem copie tel quel sur chaque poste.
+copy /Y "%ROOT%install_project_manager.cmd" "%ROOT%dist\NSoftProjectManager\install_project_manager.cmd" >nul
+
 echo.
 echo Build termine.
 echo Dossier a livrer: "%ROOT%dist\NSoftProjectManager"
