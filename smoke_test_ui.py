@@ -10,7 +10,87 @@ import nsoft_project_manager.app as app_module
 from nsoft_project_manager.config import AppConfig
 from nsoft_project_manager.editlock import EditLock
 from nsoft_project_manager.forms import RecordDialog
+from nsoft_project_manager.protoncli import ProtonCli
+from nsoft_project_manager.protonlock import ProtonLockManager
 from nsoft_project_manager.storage import format_date_display
+from nsoft_project_manager.writeguard import WriteGuard
+
+
+LOCK_DIR = "/shared-with-me/Projets/.nsoft-locks"
+
+
+class FakeProtonRemote:
+    """Faux serveur Proton, avec la seule garantie qui compte.
+
+    La creation d'un dossier echoue si le nom existe deja : c'est exactement
+    le comportement verifie sur le vrai CLI, et le seul sur lequel repose
+    l'exclusion. Les erreurs sortent en texte libre avec le code 1, comme le
+    vrai CLI, pour qu'aucun code ne prenne l'habitude de les analyser.
+    """
+
+    def __init__(self, author: str = "test@nsoft.fr"):
+        self.author = author
+        self.folders: dict[str, dict] = {LOCK_DIR: {}}
+        self.offline = False
+
+    def __call__(self, args, timeout_seconds):
+        if self.offline:
+            return (1, "", "network unreachable")
+        command = args[1:]
+        if command[:2] == ["filesystem", "create-folder"]:
+            parent, name = command[2], command[3]
+            names = self.folders.setdefault(parent, {})
+            if name in names:
+                return (1, "", "A file or folder with that name already exists")
+            names[name] = self.author
+            self.folders.setdefault(f"{parent}/{name}", {})
+            return (0, "", "")
+        if command[:2] == ["filesystem", "list"]:
+            path = command[2]
+            if path not in self.folders:
+                return (1, "", f"Node not found: {path}")
+            nodes = [
+                {
+                    "name": {"ok": True, "value": name},
+                    "type": "folder",
+                    "nameAuthor": {"ok": True, "value": author},
+                    "creationTime": "2026-09-02T10:00:00.000Z",
+                }
+                for name, author in self.folders[path].items()
+            ]
+            return (0, json.dumps(nodes), "")
+        if command[:2] == ["filesystem", "trash"]:
+            path = command[2]
+            parent, _, name = path.rpartition("/")
+            self.folders.get(parent, {}).pop(name, None)
+            self.folders.pop(path, None)
+            return (0, "", "")
+        return (1, "", "commande inconnue")
+
+
+def install_fake_proton(app, remote=None):
+    """Branche le faux serveur Proton sur une application deja construite."""
+    remote = remote or FakeProtonRemote()
+    app.proton_cli = ProtonCli("proton-drive.exe", runner=remote)
+    app.lock_manager = ProtonLockManager(app.proton_cli, LOCK_DIR)
+    app.write_guard = WriteGuard(app.repository, app.lock_manager)
+    app.collaboration_ready = True
+    # La fenetre d'attente fait tourner une boucle d'evenements imbriquee, qui
+    # perturberait les tests d'ouverture de formulaire. Le travail lui-meme est
+    # identique.
+    app._run_with_progress = lambda message, work: work()
+    return remote
+
+
+def sync_generation(app) -> None:
+    """Aligne jalon distant et empreintes locales apres une ecriture directe.
+
+    Les tests remplissent le depot sans passer par WriteGuard : sans ce
+    recalage, la copie locale paraitrait a juste titre incoherente.
+    """
+    ticket = app.write_guard.begin_write()
+    assert ticket is not None
+    app.write_guard.complete_write(ticket)
 
 
 def descendants(widget):
@@ -25,8 +105,12 @@ def read_dialog_entry(root, opener, label_text):
 
     def inspect():
         dialog_window = next(
-            child for child in root.winfo_children() if isinstance(child, tk.Toplevel)
+            (child for child in root.winfo_children() if isinstance(child, tk.Toplevel)),
+            None,
         )
+        if dialog_window is None:
+            captured["error"] = "aucun formulaire ouvert (edition refusee ?)"
+            return
         widgets = list(descendants(dialog_window))
         label_index = next(
             index
@@ -48,15 +132,17 @@ def read_dialog_entry(root, opener, label_text):
 
     root.after(50, inspect)
     opener()
+    if "error" in captured:
+        raise AssertionError(captured["error"])
     return captured.get("value")
 
 
-def check_lock_guarded_validator(app, data_folder, project) -> None:
+def check_lock_guarded_validator(app, data_folder, project, remote) -> None:
     """Couvre le filet du moment de l'enregistrement (on_validate du RecordDialog).
 
-    La boite de dialogue etant modale, ce validateur est le seul endroit ou la main
-    peut etre reprise sans perdre la saisie : il doit la proposer, et refuser
-    honnetement quand la reprise est impossible ou refusee.
+    La boite de dialogue etant modale, ce validateur est le seul endroit ou la
+    main peut etre reprise sans perdre la saisie : il doit la proposer, et
+    refuser honnetement quand la reprise est impossible ou refusee.
     """
     askyesno_calls = []
     answers = []
@@ -69,21 +155,22 @@ def check_lock_guarded_validator(app, data_folder, project) -> None:
 
     app_module.messagebox.askyesno = recording_askyesno
     try:
-        lock_path = Path(data_folder) / "edition.lock"
         project_id = project["project_id"]
         fresh_stamp = app.repository.read_updated_at("project", project_id)
 
-        # 1. Un autre poste actif detient la main et la reprise est refusee :
-        #    le validateur doit avoir propose la reprise, puis refuser d'enregistrer
-        #    sans promettre que la saisie est conservee ailleurs que dans la boite.
+        # 1. Un autre poste detient le mutex distant et la reprise est refusee :
+        #    le validateur doit avoir propose la reprise, puis refuser
+        #    d'enregistrer sans promettre que la saisie est conservee ailleurs.
         if app.edit_lock.holds_lock():
             app.edit_lock.release()
+        app._release_proton_lock()
         foreign = EditLock(data_folder, "Marie", host_name="PC-MARIE")
         assert foreign.acquire("manuel") is True
+        remote.folders[LOCK_DIR]["edition"] = "marie@nsoft.fr"
 
         validator = app._lock_guarded_validator("project", project_id, fresh_stamp)
         askyesno_calls.clear()
-        answers.append(False)
+        answers.extend([False, False])
         try:
             validator({})
         except ValueError as exc:
@@ -91,30 +178,24 @@ def check_lock_guarded_validator(app, data_folder, project) -> None:
         else:
             raise AssertionError("ValueError attendue quand la main est ailleurs")
 
-        assert len(askyesno_calls) == 1
-        assert "Marie (PC-MARIE)" in askyesno_calls[0]["message"]
+        # Le detenteur est nomme d'apres le serveur, pas d'apres edition.lock.
+        assert len(askyesno_calls) == 2
+        assert "marie@nsoft.fr" in askyesno_calls[0]["message"]
         assert "conservee" not in refusal
         assert "n'a pas pu etre reprise" in refusal
         assert "reste ouvert" in refusal
-        assert foreign.holds_lock() is True
 
-        # 2. Meme situation mais le poste detenteur est inactif et la reprise est
-        #    acceptee : l'enregistrement doit pouvoir continuer.
-        payload = json.loads(lock_path.read_text(encoding="utf-8"))
-        stale = (datetime.now() - timedelta(seconds=4000)).strftime("%Y-%m-%d %H:%M:%S")
-        payload["heartbeat"] = stale
-        payload["acquired_at"] = stale
-        lock_path.write_text(json.dumps(payload), encoding="utf-8")
-
+        # 2. Meme situation, mais le deverrouillage force est accepte :
+        #    l'enregistrement doit pouvoir continuer.
         askyesno_calls.clear()
-        answers.append(True)
+        answers.extend([False, True])
         validator({})  # ne doit pas lever
-        assert len(askyesno_calls) == 1
+        assert len(askyesno_calls) == 2
         assert app.edit_lock.holds_lock() is True
-        assert foreign.holds_lock() is False
+        assert app.lock_manager.holds_lock is True
 
-        # 3. Verrou en main mais fiche modifiee entre-temps : refus, sans proposer
-        #    de reprise (la logique de fraicheur reste inchangee).
+        # 3. Verrou en main mais fiche modifiee entre-temps : refus, sans
+        #    proposer de reprise (la logique de fraicheur reste inchangee).
         askyesno_calls.clear()
         stale_validator = app._lock_guarded_validator(
             "project", project_id, "2020-01-01 00:00:00"
@@ -140,13 +221,13 @@ def check_lock_guarded_validator(app, data_folder, project) -> None:
             raise AssertionError("ValueError attendue sur une fiche supprimee")
 
         app.edit_lock.release()
+        app._release_proton_lock()
     finally:
         app_module.messagebox.askyesno = previous_askyesno
 
 
-def check_unknown_lock_banner(app, data_folder) -> None:
-    """Un edition.lock illisible doit etre annonce comme tel, pas comme un verrou libre."""
-    lock_path = Path(data_folder) / "edition.lock"
+def check_read_only_without_proton(app) -> None:
+    """Sans verrou distant Proton, aucun chemin d'ecriture ne doit s'ouvrir."""
     previous_showwarning = app_module.messagebox.showwarning
     warnings = []
 
@@ -154,21 +235,51 @@ def check_unknown_lock_banner(app, data_folder) -> None:
         warnings.append(args[1] if len(args) > 1 else kwargs.get("message", ""))
 
     app_module.messagebox.showwarning = recording_showwarning
+    app.collaboration_ready = False
+    app.collaboration_message = "Proton Drive est injoignable."
     try:
-        lock_path.write_text('{"holder_user": "Marie", "claim', encoding="utf-8")
         app.refresh_lock_banner()
-        assert "illisible" in app.lock_status_message.get()
-        assert app.lock_button.cget("text") == "Reessayer"
+        assert "Lecture seule" in app.lock_status_message.get()
+        assert app.lock_button.cget("text") == "Se reconnecter a Proton"
 
-        # Aucune edition ne doit demarrer sur un etat de verrou inconnu.
+        # Le refus est la garantie : ecrire sans verrou distant recreerait
+        # exactement les doublons que ce mecanisme doit supprimer.
         assert app._begin_edit() is False
         assert len(warnings) == 1
+        assert "doublon" in warnings[0]
         assert app._auto_lock_stack == []
     finally:
         app_module.messagebox.showwarning = previous_showwarning
-        if lock_path.exists():
-            lock_path.unlink()
+        app.collaboration_ready = True
         app.refresh_lock_banner()
+
+
+def check_stale_copy_blocks_editing(app) -> None:
+    """Une copie locale en retard doit bloquer l'ecriture, pas la laisser passer."""
+    previous_showwarning = app_module.messagebox.showwarning
+    previous_timeout = app_module.FRESHNESS_TIMEOUT_SECONDS
+    warnings = []
+
+    def recording_showwarning(*args, **kwargs):
+        warnings.append(args[1] if len(args) > 1 else kwargs.get("message", ""))
+
+    app_module.messagebox.showwarning = recording_showwarning
+    # Sans cela, le test attendrait reellement deux minutes.
+    app_module.FRESHNESS_TIMEOUT_SECONDS = 0.0
+    try:
+        # Un autre poste publie une generation que ce poste n'a pas encore recue.
+        stamp = app.lock_manager.read_stamp()
+        app.lock_manager.publish_generation(stamp)
+
+        assert app._begin_edit() is False
+        assert warnings and "pas encore arrivees" in warnings[-1]
+        assert app._auto_lock_stack == []
+        # Le verrou distant ne doit pas rester pris apres un refus.
+        assert app.lock_manager.holds_lock is False
+    finally:
+        app_module.messagebox.showwarning = previous_showwarning
+        app_module.FRESHNESS_TIMEOUT_SECONDS = previous_timeout
+        sync_generation(app)
 
 
 def check_version_lock(app, data_folder) -> None:
@@ -233,6 +344,9 @@ def check_empty_start_date_stays_empty(root, app) -> None:
         {"name": "Projet sans date de debut", "status": "A faire", "start_date": ""},
         "Test",
     )
+    # Ecriture directe, hors WriteGuard : sans recalage la copie locale
+    # paraitrait a juste titre incoherente et l'edition serait refusee.
+    sync_generation(app)
     app.refresh_all()
     root.update_idletasks()
     app.projects_tree.tree.selection_set(project["project_id"])
@@ -252,6 +366,7 @@ def run() -> None:
         app = app_module.ProjectManagerApp(root)
         repository = app.repository
         assert repository is not None
+        remote = install_fake_proton(app)
 
         employee = repository.upsert_employee(
             {"name": "Camille", "role": "Cheffe de projet", "active": "Oui"},
@@ -321,6 +436,7 @@ def run() -> None:
             },
             "Test",
         )
+        sync_generation(app)
         app.refresh_all()
         root.update_idletasks()
 
@@ -465,16 +581,22 @@ def run() -> None:
         assert app.edit_lock.holds_lock() is False
         assert app.lock_button.cget("text") == "Prendre la main"
 
-        # Un autre poste prend la main : l'application passe en lecture seule et
-        # add_project doit rendre la main sans ouvrir de formulaire.
+        # Un autre poste prend la main. La contention se joue desormais sur le
+        # mutex distant : edition.lock ne fait plus qu'afficher le detenteur.
         other = EditLock(data_folder, "Marie", host_name="PC-MARIE")
         assert other.acquire("manuel") is True
+        remote.folders[LOCK_DIR]["edition"] = "marie@nsoft.fr"
         app.refresh_lock_banner()
         assert app.lock_button.cget("text") == "Demander la main"
         assert "Marie (PC-MARIE)" in app.lock_status_message.get()
         askyesno_calls.clear()
         assert app._begin_edit() is False
-        assert len(askyesno_calls) == 1  # la demande de main a bien ete proposee
+        # La demande de main est proposee d'abord ; le deverrouillage force
+        # n'arrive qu'en second, et refuser les deux ne doit rien casser.
+        assert len(askyesno_calls) == 2
+        assert "Demander la main" in askyesno_calls[0]
+        assert "Forcer le deverrouillage" in askyesno_calls[1]
+        assert app.lock_manager.holds_lock is False
 
         # Finding 2 : cliquer "Modifier" sans selection ne doit ni prendre la
         # main, ni proposer de demander la main, ni deranger le poste qui la
@@ -491,6 +613,7 @@ def run() -> None:
         assert state_after_edit_project.requests == []
 
         other.release()
+        del remote.folders[LOCK_DIR]["edition"]
         app.refresh_lock_banner()
         assert app.lock_button.cget("text") == "Prendre la main"
         assert app._begin_edit() is True
@@ -498,8 +621,9 @@ def run() -> None:
         app._end_edit()
         assert app.edit_lock.holds_lock() is False
 
-        check_lock_guarded_validator(app, data_folder, first_project_row)
-        check_unknown_lock_banner(app, data_folder)
+        check_lock_guarded_validator(app, data_folder, first_project_row, remote)
+        check_read_only_without_proton(app)
+        check_stale_copy_blocks_editing(app)
         check_version_lock(app, data_folder)
         check_empty_start_date_stays_empty(root, app)
 

@@ -6,15 +6,367 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from nsoft_project_manager.editlock import EditLock, LockState
+from nsoft_project_manager.freshness import FreshnessState, evaluate_freshness
+from nsoft_project_manager.writeguard import WriteGuard
+from nsoft_project_manager.protoncli import CliOutcome, ProtonCli, node_name
+from nsoft_project_manager.protonlock import (
+    LockResult,
+    ProtonLockManager,
+    Stamp,
+    parse_stamp,
+)
 from nsoft_project_manager.storage import (
     ConflictError,
     CsvRepository,
     MetaUnavailableError,
+    file_sha256,
     join_ids,
     parse_app_version,
     parse_timestamp,
     split_ids,
 )
+
+
+def _fake_runner(responses: list[tuple[int, str, str]]):
+    """Lanceur injectable : rend les reponses dans l'ordre, et note les appels."""
+    calls: list[list[str]] = []
+
+    def runner(args: list[str], timeout_seconds: float) -> tuple[int, str, str]:
+        calls.append(list(args))
+        if not responses:
+            raise AssertionError("appel CLI inattendu")
+        return responses.pop(0)
+
+    runner.calls = calls  # type: ignore[attr-defined]
+    return runner
+
+
+def test_cli_success_parses_nodes() -> None:
+    payload = '[{"name":{"ok":true,"value":"edition"},"type":"folder",'
+    payload += '"nameAuthor":{"ok":true,"value":"a@b.c"},'
+    payload += '"creationTime":"2026-09-02T15:59:04.000Z"}]'
+    runner = _fake_runner([(0, payload, "")])
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    result = cli.list_nodes("/my-files/.nsoft-locks")
+    assert result.outcome is CliOutcome.OK
+    assert result.ok is True
+    nodes = result.nodes()
+    assert len(nodes) == 1
+    assert node_name(nodes[0]) == "edition"
+    # Les arguments partent en liste, jamais via un shell, et --json est ajoute.
+    assert runner.calls[0][1:] == [
+        "filesystem",
+        "list",
+        "/my-files/.nsoft-locks",
+        "--json",
+    ]
+
+
+def test_cli_failure_is_not_parsed_as_text() -> None:
+    runner = _fake_runner([(1, "", "A file or folder with that name already exists")])
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    result = cli.create_folder("/my-files/.nsoft-locks", "edition")
+    assert result.outcome is CliOutcome.FAILED
+    assert result.ok is False
+    assert result.exit_code == 1
+    # Le texte est conserve pour le journal, mais aucune decision ne s'y appuie.
+    assert result.nodes() == []
+
+
+def test_cli_unavailable_when_runner_raises() -> None:
+    def runner(args: list[str], timeout_seconds: float):
+        raise OSError("introuvable")
+
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    result = cli.list_nodes("/my-files")
+    assert result.outcome is CliOutcome.UNAVAILABLE
+    assert result.ok is False
+
+
+def test_cli_empty_listing_is_ok() -> None:
+    runner = _fake_runner([(0, "", "")])
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    result = cli.list_nodes("/my-files/.nsoft-locks")
+    assert result.ok is True
+    assert result.nodes() == []
+
+
+def test_stamp_write_records_generation_and_hashes() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_stamp_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        assert repository.local_generation() == (0, "")
+
+        repository.stamp_write("abc123", 4)
+        assert repository.local_generation() == (4, "abc123")
+        assert repository.hashes_match() is True
+
+        # Une modification d'un CSV apres le jalon rend l'empreinte fausse :
+        # c'est le cas d'un fichier encore en cours de livraison par Proton.
+        tasks = Path(folder) / "tasks.csv"
+        tasks.write_text(tasks.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        assert repository.hashes_match() is False
+
+
+def test_hashes_cover_every_data_file() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_hash_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        hashes = repository.compute_file_hashes()
+        assert set(hashes) == {
+            "projects.csv",
+            "tasks.csv",
+            "employees.csv",
+            "company_events.csv",
+            "activity_log.csv",
+        }
+        assert all(value for value in hashes.values())
+
+
+def test_file_sha256_missing_file_is_empty() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_sha_") as folder:
+        assert file_sha256(Path(folder) / "absent.csv") == ""
+
+
+def test_stamp_write_preserves_min_app_version() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_keep_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.sync_min_app_version("0.4.0")
+        repository.stamp_write("zzz", 1)
+        payload = json.loads((Path(folder) / "meta.json").read_text(encoding="utf-8"))
+        assert payload["min_app_version"] == "0.4.0"
+        assert payload["write_id"] == "zzz"
+
+
+LOCK_DIR = "/my-files/Projets/.nsoft-locks"
+
+
+def _lock_manager(responses):
+    runner = _fake_runner(responses)
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    manager = ProtonLockManager(cli, LOCK_DIR)
+    return manager, runner
+
+
+def test_acquire_succeeds_on_folder_creation() -> None:
+    manager, runner = _lock_manager([(0, "", "")])
+    outcome = manager.acquire()
+    assert outcome.result is LockResult.ACQUIRED
+    assert outcome.may_write is True
+    assert runner.calls[0][1:] == [
+        "filesystem",
+        "create-folder",
+        LOCK_DIR,
+        "edition",
+    ]
+
+
+def test_acquire_already_locked_is_classified_by_listing() -> None:
+    listing = '[{"name":{"ok":true,"value":"edition"},"type":"folder",'
+    listing += '"nameAuthor":{"ok":true,"value":"marie@nsoft.fr"},'
+    listing += '"creationTime":"2026-09-02T14:02:00.000Z"}]'
+    manager, runner = _lock_manager([
+        (1, "", "A file or folder with that name already exists"),
+        (0, listing, ""),
+    ])
+    outcome = manager.acquire()
+    assert outcome.result is LockResult.ALREADY_LOCKED
+    assert outcome.may_write is False
+    assert outcome.holder is not None
+    assert outcome.holder.email == "marie@nsoft.fr"
+    # La creation reste l'unique porte atomique : elle precede la lecture.
+    assert runner.calls[0][2] == "create-folder"
+    assert runner.calls[1][2] == "list"
+
+
+def test_acquire_network_error_when_listing_also_fails() -> None:
+    manager, _ = _lock_manager([
+        (1, "", "peu importe"),
+        (1, "", "peu importe"),
+    ])
+    outcome = manager.acquire()
+    assert outcome.result is LockResult.NETWORK_ERROR
+    assert outcome.may_write is False
+
+
+def test_acquire_retries_once_when_lock_absent_after_failure() -> None:
+    manager, _ = _lock_manager([
+        (1, "", "erreur transitoire"),
+        (0, "[]", ""),
+        (0, "", ""),
+    ])
+    outcome = manager.acquire()
+    assert outcome.result is LockResult.ACQUIRED
+
+
+def test_acquire_cli_unavailable() -> None:
+    def runner(args, timeout_seconds):
+        raise OSError("exe absent")
+
+    cli = ProtonCli("proton-drive.exe", runner=runner)
+    outcome = ProtonLockManager(cli, LOCK_DIR).acquire()
+    assert outcome.result is LockResult.CLI_UNAVAILABLE
+    assert outcome.may_write is False
+
+
+def test_parse_stamp() -> None:
+    assert parse_stamp("stamp-000007-abc123") == Stamp(7, "abc123", "stamp-000007-abc123")
+    assert parse_stamp("edition") is None
+    assert parse_stamp("stamp-nope-abc") is None
+
+
+def test_read_stamp_takes_highest_counter() -> None:
+    listing = (
+        '[{"name":{"ok":true,"value":"stamp-000002-bbb"},"type":"folder"},'
+        '{"name":{"ok":true,"value":"stamp-000010-ccc"},"type":"folder"},'
+        '{"name":{"ok":true,"value":"edition"},"type":"folder"}]'
+    )
+    manager, _ = _lock_manager([(0, listing, "")])
+    stamp = manager.read_stamp()
+    assert stamp is not None
+    assert stamp.counter == 10
+    assert stamp.write_id == "ccc"
+
+
+def test_publish_generation_creates_next_counter() -> None:
+    manager, runner = _lock_manager([(0, "", "")])
+    ticket = manager.publish_generation(Stamp(4, "old", "stamp-000004-old"))
+    assert ticket is not None
+    assert ticket.generation == 5
+    created = runner.calls[0][4]
+    assert created.startswith("stamp-000005-")
+    assert created.endswith(ticket.write_id)
+
+
+def test_publish_generation_from_nothing_starts_at_one() -> None:
+    manager, runner = _lock_manager([(0, "", "")])
+    ticket = manager.publish_generation(None)
+    assert ticket is not None
+    assert ticket.generation == 1
+    assert runner.calls[0][4].startswith("stamp-000001-")
+
+
+def test_publish_generation_returns_none_on_failure() -> None:
+    manager, _ = _lock_manager([(1, "", "echec")])
+    assert manager.publish_generation(None) is None
+
+
+def test_freshness_bootstrap_without_remote_stamp_is_fresh() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        # Dossier partage jamais ecrit par une version a jour : migration.
+        assert evaluate_freshness(repository, None) is FreshnessState.FRESH
+
+
+def test_freshness_matching_generation_and_hashes_is_fresh() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh2_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        stamp = Stamp(3, "aaa", "stamp-000003-aaa")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.FRESH
+
+
+def test_freshness_behind_remote_generation_is_stale() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh3_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        # Un autre poste a publie la generation 4 : la notre est en retard.
+        stamp = Stamp(4, "bbb", "stamp-000004-bbb")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.STALE
+
+
+def test_freshness_stale_when_csv_not_yet_delivered() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh4_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        # meta.json est arrive, tasks.csv pas encore : le compteur concorde
+        # mais les empreintes non.
+        (Path(folder) / "tasks.csv").write_text("", encoding="utf-8")
+        stamp = Stamp(3, "aaa", "stamp-000003-aaa")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.STALE
+
+
+def test_freshness_unknown_when_local_ahead_of_remote() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh5_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        # Un poste en avance sur le serveur ne doit jamais etre declare frais.
+        stamp = Stamp(2, "old", "stamp-000002-old")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.UNKNOWN
+
+
+def test_freshness_unknown_when_meta_is_corrupt() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh6_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        (Path(folder) / "meta.json").write_text("{tronque", encoding="utf-8")
+        # meta.json illisible ne doit jamais passer pour une installation neuve.
+        assert evaluate_freshness(repository, None) is FreshnessState.UNKNOWN
+
+
+def test_freshness_unknown_when_same_counter_different_write() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_fresh7_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        repository.stamp_write("aaa", 3)
+        # Deux postes ont publie la meme generation : etat inexplicable.
+        stamp = Stamp(3, "bbb", "stamp-000003-bbb")
+        assert evaluate_freshness(repository, stamp) is FreshnessState.UNKNOWN
+
+
+def test_config_roundtrip_keeps_proton_fields() -> None:
+    from nsoft_project_manager.config import AppConfig
+
+    config = AppConfig(
+        shared_data_folder="C:/partage",
+        user_name="Marie",
+        proton_cli_path="C:/app/proton-drive.exe",
+        proton_remote_lock_dir="/shared-with-me/Projets/.nsoft-locks",
+        collaboration_enabled=True,
+    )
+    assert config.proton_remote_lock_dir.endswith(".nsoft-locks")
+    assert config.collaboration_enabled is True
+
+
+def test_write_guard_publishes_before_local_write() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_guard_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        manager, _ = _lock_manager([
+            (0, "[]", ""),   # read_stamp de check_freshness : aucun jalon
+            (0, "[]", ""),   # read_stamp de begin_write
+            (0, "", ""),     # create-folder du jalon de generation 1
+        ])
+        guard = WriteGuard(repository, manager)
+        assert guard.check_freshness() is FreshnessState.FRESH
+        ticket = guard.begin_write()
+        assert ticket is not None
+        assert ticket.generation == 1
+        # Le jalon distant est publie avant que meta.json ne bouge.
+        assert repository.local_generation() == (0, "")
+        guard.complete_write(ticket)
+        assert repository.local_generation() == (1, ticket.write_id)
+        assert repository.hashes_match() is True
+
+
+def test_write_guard_refuses_when_publish_fails() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsoft_guard2_") as folder:
+        repository = CsvRepository(folder)
+        repository.initialize()
+        manager, _ = _lock_manager([
+            (0, "[]", ""),
+            (1, "", "echec"),
+        ])
+        guard = WriteGuard(repository, manager)
+        assert guard.begin_write() is None
+        # Rien ne doit avoir ete jalonne localement.
+        assert repository.local_generation() == (0, "")
 
 
 def test_split_and_join_ids() -> None:
@@ -99,44 +451,22 @@ def test_lock_acquire_and_release() -> None:
         assert state.holder_user == "Marie"
         assert state.holder_host == "PC-MARIE"
         assert state.holder_label() == "Marie (PC-MARIE)"
-        assert luc.acquire("auto") is False
-        assert luc.holds_lock() is False
+        # edition.lock n'arbitre plus rien : il enregistre qui a la main pour
+        # l'affichage. Refuser ici laisserait un bandeau faux pour toujours si
+        # le poste de Marie disparaissait, puisque la reprise sur verrou perime
+        # a ete retiree. L'exclusion vient du mutex distant Proton, sans lequel
+        # Luc n'atteindrait jamais cet appel.
+        assert luc.acquire("auto") is True
+        assert luc.holds_lock() is True
+        assert marie.holds_lock() is False
 
+        luc.release()
+        marie.acquire("auto")
         marie.release()
         assert marie.holds_lock() is False
         assert luc.read_state().is_free is True
         assert luc.acquire("manuel") is True
         assert luc.read_state().mode == "manuel"
-
-
-def test_lock_takeover_when_stale() -> None:
-    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
-        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
-        luc = EditLock(folder, "Luc", host_name="PC-LUC")
-
-        marie.acquire("manuel")
-        state = luc.read_state()
-        assert state.is_stale() is False
-        assert state.is_stale(datetime.now() + timedelta(seconds=400)) is True
-
-        assert luc.acquire("auto") is False
-        assert luc.acquire("auto", force=True) is True
-        assert luc.holds_lock() is True
-        # Marie a perdu la main sans le savoir : son claim_id ne correspond plus.
-        assert marie.holds_lock() is False
-
-        # Verrou reellement perime sur le disque : la reprise reste une reprise, elle
-        # exige force=True pour que la confirmation reste a la charge de l'appelant.
-        lock_path = Path(folder, "edition.lock")
-        payload = json.loads(lock_path.read_text(encoding="utf-8"))
-        old = (datetime.now() - timedelta(seconds=4000)).strftime("%Y-%m-%d %H:%M:%S")
-        payload["heartbeat"] = old
-        payload["acquired_at"] = old
-        lock_path.write_text(json.dumps(payload), encoding="utf-8")
-
-        assert marie.read_state().is_stale() is True
-        assert marie.acquire("auto") is False
-        assert marie.acquire("auto", force=True) is True
 
 
 def test_lock_requests() -> None:
@@ -184,46 +514,6 @@ def test_lock_heartbeat_refreshes() -> None:
         assert first
         state = marie.beat()
         assert state.heartbeat >= first
-
-
-def test_lock_read_state_fails_closed() -> None:
-    """Un edition.lock illisible ne doit jamais passer pour un verrou libre."""
-    with tempfile.TemporaryDirectory(prefix="nsoft_lock_") as folder:
-        marie = EditLock(folder, "Marie", host_name="PC-MARIE")
-        luc = EditLock(folder, "Luc", host_name="PC-LUC")
-
-        assert marie.acquire("manuel") is True
-
-        # JSON tronque, comme un fichier a moitie livre par Proton Drive.
-        Path(folder, "edition.lock").write_text(
-            '{"holder_user": "Marie", "claim_id": "abc', encoding="utf-8"
-        )
-
-        state = luc.read_state()
-        assert state.is_unknown is True
-        assert state.is_free is False
-        assert state.is_stale() is False
-        assert state.is_stale(datetime.now() + timedelta(seconds=4000)) is False
-
-        # Ni prise normale, ni prise forcee : on ne vole pas un verrou qu'on ne sait
-        # pas lire.
-        assert luc.acquire("auto") is False
-        assert luc.acquire("auto", force=True) is False
-        assert luc.holds_lock() is False
-
-        # Le detenteur lui-meme ne se croit plus detenteur, et son battement de
-        # coeur n'ecrase pas le fichier.
-        assert marie.holds_lock() is False
-        assert marie.beat().is_unknown is True
-
-        # Une demande de main n'ecrit pas non plus par-dessus l'etat inconnu.
-        luc.request()
-        assert luc.read_state().is_unknown is True
-
-        # Fichier absent = reellement libre, comportement inchange.
-        Path(folder, "edition.lock").unlink()
-        assert luc.read_state().is_free is True
-        assert luc.acquire("auto") is True
 
 
 def test_delete_conflict() -> None:
@@ -275,8 +565,27 @@ def test_delete_conflict() -> None:
 def test_lock_state_defaults() -> None:
     empty = LockState()
     assert empty.is_free is True
-    assert empty.is_stale() is False
     assert empty.holder_label() == ""
+
+
+def test_edit_lock_is_display_metadata_only() -> None:
+    """edition.lock ne porte plus aucune garantie d'exclusion."""
+    with tempfile.TemporaryDirectory(prefix="nsoft_edit_") as folder:
+        lock = EditLock(folder, "Marie", "POSTE-3")
+        assert lock.acquire("manuel") is True
+        state = lock.read_state()
+        assert state.holder_label() == "Marie (POSTE-3)"
+        assert not hasattr(state, "is_unknown")
+        assert not hasattr(state, "is_stale")
+        lock.release()
+        assert lock.read_state().is_free is True
+
+
+def test_app_version_is_the_new_floor() -> None:
+    """Le palier passe a 0.4.0 : un poste en 0.3.0 ecrirait sans verrou distant."""
+    from nsoft_project_manager import APP_VERSION
+
+    assert APP_VERSION == "0.4.0"
 
 
 def test_parse_app_version() -> None:
@@ -339,21 +648,49 @@ def test_min_app_version_unreadable_meta() -> None:
 
 
 def run() -> None:
+    test_cli_success_parses_nodes()
+    test_cli_failure_is_not_parsed_as_text()
+    test_cli_unavailable_when_runner_raises()
+    test_cli_empty_listing_is_ok()
+    test_acquire_succeeds_on_folder_creation()
+    test_acquire_already_locked_is_classified_by_listing()
+    test_acquire_network_error_when_listing_also_fails()
+    test_acquire_retries_once_when_lock_absent_after_failure()
+    test_acquire_cli_unavailable()
+    test_parse_stamp()
+    test_read_stamp_takes_highest_counter()
+    test_publish_generation_creates_next_counter()
+    test_publish_generation_from_nothing_starts_at_one()
+    test_publish_generation_returns_none_on_failure()
+    test_stamp_write_records_generation_and_hashes()
+    test_hashes_cover_every_data_file()
+    test_file_sha256_missing_file_is_empty()
+    test_stamp_write_preserves_min_app_version()
+    test_freshness_bootstrap_without_remote_stamp_is_fresh()
+    test_freshness_matching_generation_and_hashes_is_fresh()
+    test_freshness_behind_remote_generation_is_stale()
+    test_freshness_stale_when_csv_not_yet_delivered()
+    test_freshness_unknown_when_local_ahead_of_remote()
+    test_freshness_unknown_when_meta_is_corrupt()
+    test_freshness_unknown_when_same_counter_different_write()
+    test_config_roundtrip_keeps_proton_fields()
+    test_write_guard_publishes_before_local_write()
+    test_write_guard_refuses_when_publish_fails()
     test_split_and_join_ids()
     test_parse_timestamp()
     test_conflict_detection()
     test_creation_ignores_expected_updated_at()
     test_lock_acquire_and_release()
-    test_lock_takeover_when_stale()
     test_lock_requests()
     test_lock_reacquire_preserves_requests()
     test_lock_heartbeat_refreshes()
-    test_lock_read_state_fails_closed()
     test_delete_conflict()
+    test_app_version_is_the_new_floor()
     test_parse_app_version()
     test_min_app_version_seeds_and_raises()
     test_min_app_version_unreadable_meta()
     test_lock_state_defaults()
+    test_edit_lock_is_display_metadata_only()
 
 
 if __name__ == "__main__":

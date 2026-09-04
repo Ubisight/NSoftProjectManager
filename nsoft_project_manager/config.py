@@ -15,6 +15,12 @@ class AppConfig:
     shared_data_folder: str = ""
     user_name: str = ""
     company_name: str = "NSoft"
+    # Verrou distant Proton. Le chemin distant ne peut pas etre deduit du
+    # chemin Windows : le meme dossier partage apparait sous /shared-by-me
+    # pour son proprietaire et sous /shared-with-me pour un invite.
+    proton_cli_path: str = ""
+    proton_remote_lock_dir: str = ""
+    collaboration_enabled: bool = False
 
 
 def ensure_config_dir() -> None:
@@ -34,6 +40,9 @@ def load_config() -> AppConfig:
         shared_data_folder=payload.get("shared_data_folder", ""),
         user_name=payload.get("user_name", ""),
         company_name=payload.get("company_name", "NSoft"),
+        proton_cli_path=payload.get("proton_cli_path", ""),
+        proton_remote_lock_dir=payload.get("proton_remote_lock_dir", ""),
+        collaboration_enabled=bool(payload.get("collaboration_enabled", False)),
     )
 
 
