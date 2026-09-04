@@ -9,6 +9,11 @@ build/
 dist/
 *.spec
 
+# CLI Proton livre avec l'application: binaire tiers de 116 Mo, au-dela de
+# la limite de 100 Mo de GitHub. Il se telecharge sur proton.me/drive/download
+# et se place a la racine avant de lancer build_project_manager.cmd.
+proton-drive.exe
+
 # Donnees locales et partagees
 *.csv
 meta.json
