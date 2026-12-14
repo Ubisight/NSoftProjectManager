@@ -1,4 +1,4 @@
-from nsoft_project_manager.app import launch
+from gestionnaire_crm import launch
 
 
 if __name__ == "__main__":

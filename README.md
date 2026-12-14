@@ -23,6 +23,33 @@ Application desktop Windows pour:
 - afficher un agenda mensuel cliquable pour les indisponibilites et rendez-vous d'entreprise
 - enregistrer clairement les modifications via un bouton d'action explicite dans chaque formulaire
 - stocker les donnees dans un dossier partage choisi au premier lancement
+- suivre les sociétés, contacts, échanges et relances avec le bouton `CRM`
+
+## CRM partagé
+
+Synchronisez le dossier CRM complet avec Proton Drive. Au premier clic sur
+`CRM`, choisissez le classeur `CRM_NSOFT.xlsx` et indiquez votre nom.
+Le dossier voisin `Journal_CRM` contient l'identifiant du registre et les
+saisies. Le chemin du classeur, l'identifiant et le nom de l'utilisateur sont
+mémorisés sur le poste. La flèche à côté du bouton donne accès aux réglages.
+La variable d'environnement facultative `NSOFT_CRM_REGISTRE` permet de limiter
+l'application à l'UUID du registre de l'équipe.
+
+Chaque enregistrement produit un fichier distinct dans le journal partagé.
+Une fois la synchronisation terminée, les autres postes retrouvent les mêmes
+relances. Le bouton `Vérifications` signale les saisies contradictoires ou les
+éléments manquants. Saisissez les changements via le CRM et conservez le journal
+avec le classeur lors des sauvegardes.
+
+Un seul poste Windows équipé d'Excel consolide les saisies dans le classeur
+pendant que Project Manager est ouvert. La configuration existante de ce poste
+est conservée. Pour désigner le premier poste de consolidation, exécutez
+depuis les sources la commande suivante avec le chemin du classeur existant
+(onglets Sociétés, Contacts, Interactions et Actions, en-têtes en ligne 5).
+
+```cmd
+python -c "from crm_partage.publication import activer_publication; import sys; activer_publication(sys.argv[1])" "C:\chemin\CRM_NSOFT.xlsx"
+```
 
 ## Stockage
 
@@ -131,7 +158,14 @@ quotidien. La verification a l'enregistrement n'est qu'un dernier signal d'alert
 ### En Python
 
 ```cmd
+python -m pip install -r requirements.txt
 python main.py
+```
+
+Les tests du CRM utilisent des registres temporaires.
+
+```cmd
+python -m unittest discover -s tests -v
 ```
 
 ### Build Windows

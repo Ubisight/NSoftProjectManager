@@ -3,19 +3,22 @@ setlocal
 
 set "ROOT=%~dp0"
 set "VENV=%ROOT%.venv-launcher"
+cd /d "%ROOT%" || exit /b 1
 
 if not exist "%VENV%" (
-  python -m venv "%VENV%"
+  python -m venv "%VENV%" || exit /b 1
 )
 
-call "%VENV%\Scripts\activate.bat"
+call "%VENV%\Scripts\activate.bat" || exit /b 1
 python -m pip install --upgrade pip
-python -m pip install pyinstaller
+python -m pip install pyinstaller -r "%ROOT%requirements.txt" || exit /b 1
 
 rem Construction en dossier: le CLI Proton est livre a cote de l'executable, a
 rem un chemin stable. Avec --onefile, les 120 Mo du CLI seraient re-extraits
 rem dans un dossier temporaire a chaque lancement.
-pyinstaller --noconfirm --onedir --windowed --name NSoftProjectManager "%ROOT%main.py"
+python -m PyInstaller --noconfirm --onedir --windowed --name NSoftProjectManager ^
+  --hidden-import et_xmlfile --add-data "%ROOT%crm_partage\materialiser.ps1;crm_partage" ^
+  "%ROOT%main.py" || exit /b 1
 
 if exist "%ROOT%proton-drive.exe" (
   copy /Y "%ROOT%proton-drive.exe" "%ROOT%dist\NSoftProjectManager\proton-drive.exe" >nul
